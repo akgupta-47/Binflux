@@ -1,5 +1,9 @@
 use anyhow::{Context, Result};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicI64, AtomicU64, Ordering},
+};
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -17,6 +21,87 @@ pub struct Metrics {
     last_checkpoint_timestamp_seconds: AtomicU64,
     last_checkpoint_position: AtomicU64,
     schema_versions_total: AtomicU64,
+    schema_load: Mutex<Histogram>,
+    commit_to_ack: Mutex<Histogram>,
+}
+
+/// Bounded log-linear latency histogram in microseconds (about 12% bucket width).
+pub struct Histogram {
+    buckets: Vec<u64>,
+    count: u64,
+    sum_us: u64,
+    max_us: u64,
+}
+
+const SUB_BUCKETS: u64 = 8;
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self {
+            buckets: vec![0; (64 * SUB_BUCKETS) as usize],
+            count: 0,
+            sum_us: 0,
+            max_us: 0,
+        }
+    }
+}
+
+impl Histogram {
+    fn index(value: u64) -> usize {
+        if value < SUB_BUCKETS {
+            return value as usize;
+        }
+        let exponent = 63 - u64::from(value.leading_zeros());
+        let mantissa = (value >> (exponent - 3)) & (SUB_BUCKETS - 1);
+        (exponent * SUB_BUCKETS + mantissa) as usize
+    }
+
+    fn upper_bound(index: usize) -> u64 {
+        let index = index as u64;
+        if index < SUB_BUCKETS {
+            return index;
+        }
+        let exponent = index / SUB_BUCKETS;
+        let mantissa = index % SUB_BUCKETS;
+        ((SUB_BUCKETS + mantissa + 1) << (exponent - 3)).saturating_sub(1)
+    }
+
+    pub fn record(&mut self, duration: Duration) {
+        let micros = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        self.buckets[Self::index(micros)] += 1;
+        self.count += 1;
+        self.sum_us = self.sum_us.saturating_add(micros);
+        self.max_us = self.max_us.max(micros);
+    }
+
+    /// Upper bound of the bucket holding the given quantile, capped at the observed maximum.
+    pub fn quantile_us(&self, quantile: f64) -> u64 {
+        if self.count == 0 {
+            return 0;
+        }
+        let rank = ((self.count as f64) * quantile).ceil().max(1.0) as u64;
+        let mut seen = 0;
+        for (index, count) in self.buckets.iter().enumerate() {
+            seen += count;
+            if seen >= rank {
+                return Self::upper_bound(index).min(self.max_us);
+            }
+        }
+        self.max_us
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PerfSummary {
+    pub schema_loads: u64,
+    pub schema_load_p50_us: u64,
+    pub schema_load_p95_us: u64,
+    pub schema_load_total_ms: u64,
+    pub deliveries: u64,
+    pub commit_to_ack_p50_us: u64,
+    pub commit_to_ack_p95_us: u64,
+    pub commit_to_ack_max_us: u64,
+    pub events: u64,
 }
 
 impl Metrics {
@@ -47,6 +132,36 @@ impl Metrics {
 
     pub fn queue_depth(&self, depth: usize) {
         self.queue_depth.store(depth as i64, Ordering::Relaxed);
+    }
+
+    pub fn schema_load(&self, duration: Duration) {
+        self.schema_load
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .record(duration);
+    }
+
+    pub fn commit_to_ack(&self, duration: Duration) {
+        self.commit_to_ack
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .record(duration);
+    }
+
+    pub fn perf_summary(&self) -> PerfSummary {
+        let schema = self.schema_load.lock().unwrap_or_else(|p| p.into_inner());
+        let ack = self.commit_to_ack.lock().unwrap_or_else(|p| p.into_inner());
+        PerfSummary {
+            schema_loads: schema.count,
+            schema_load_p50_us: schema.quantile_us(0.50),
+            schema_load_p95_us: schema.quantile_us(0.95),
+            schema_load_total_ms: schema.sum_us / 1000,
+            deliveries: ack.count,
+            commit_to_ack_p50_us: ack.quantile_us(0.50),
+            commit_to_ack_p95_us: ack.quantile_us(0.95),
+            commit_to_ack_max_us: ack.max_us,
+            events: self.events_total.load(Ordering::Relaxed),
+        }
     }
 
     pub fn schema_version_seen(&self) {
@@ -122,8 +237,34 @@ fn unix_seconds() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::Metrics;
-    use std::sync::Arc;
+    use super::{Histogram, Metrics};
+    use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn histogram_quantiles_are_within_bucket_precision() {
+        let mut histogram = Histogram::default();
+        for micros in 1..=1000u64 {
+            histogram.record(Duration::from_micros(micros));
+        }
+        let p50 = histogram.quantile_us(0.50);
+        let p95 = histogram.quantile_us(0.95);
+        assert!((500..=575).contains(&p50), "p50 {p50}");
+        assert!((950..=1000).contains(&p95), "p95 {p95}");
+        assert_eq!(histogram.quantile_us(1.0), 1000);
+        assert_eq!(Histogram::default().quantile_us(0.5), 0);
+    }
+
+    #[test]
+    fn perf_summary_reports_recorded_timings() {
+        let metrics = Metrics::default();
+        metrics.schema_load(Duration::from_millis(2));
+        metrics.commit_to_ack(Duration::from_millis(7));
+        let summary = metrics.perf_summary();
+        assert_eq!(summary.schema_loads, 1);
+        assert_eq!(summary.schema_load_total_ms, 2);
+        assert_eq!(summary.deliveries, 1);
+        assert_eq!(summary.commit_to_ack_max_us, 7000);
+    }
 
     #[test]
     fn exposition_reports_transaction_and_connection_metrics() {

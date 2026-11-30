@@ -37,6 +37,7 @@ struct PendingDelivery {
     checkpoint: Checkpoint,
     event_count: usize,
     acknowledged: bool,
+    committed_at: Instant,
 }
 impl Transaction {
     fn new() -> Self {
@@ -180,6 +181,9 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
     tokio::pin!(shutdown);
     let mut checkpoint_tick = tokio::time::interval(checkpoint_writer.flush_interval);
     checkpoint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut perf_tick = tokio::time::interval(PERF_LOG_INTERVAL);
+    perf_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_perf_deliveries = 0u64;
     let mut delivery_tasks: JoinSet<Result<(usize, usize)>> = JoinSet::new();
     let mut pending_deliveries = VecDeque::new();
     let mut next_delivery_sequence = 0usize;
@@ -201,6 +205,9 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
             }
             _ = checkpoint_tick.tick() => {
                 checkpoint_writer.flush_if_due(&metrics)?;
+            }
+            _ = perf_tick.tick() => {
+                log_perf_summary(&metrics, &mut last_perf_deliveries, false);
             }
             result = delivery_tasks.join_next(), if !delivery_tasks.is_empty() => {
                 apply_delivery_result(result, &mut pending_deliveries, &mut checkpoint_writer, &shared, &metrics)?;
@@ -259,6 +266,7 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
     )
     .await?;
     checkpoint_writer.flush(&metrics)?;
+    log_perf_summary(&metrics, &mut last_perf_deliveries, true);
     pool.disconnect()
         .await
         .context("closing schema lookup pool")?;
@@ -424,7 +432,9 @@ async fn process_event(
                     .any(|db| db == &map.database_name);
             let (columns, schema_version) = if included {
                 metrics.schema_version_seen();
+                let started = Instant::now();
                 let (columns, version) = load_schema(pool, &map).await?;
+                metrics.schema_load(started.elapsed());
                 (Some(columns), Some(version))
             } else {
                 (None, None)
@@ -715,6 +725,7 @@ async fn commit(
         checkpoint: checkpoint.clone(),
         event_count,
         acknowledged: false,
+        committed_at: Instant::now(),
     });
     *planned_checkpoint = Some(checkpoint);
     tx.clear();
@@ -737,6 +748,7 @@ fn apply_delivery_result(
         .context("delivery acknowledgement has no matching source transaction")?;
     delivery.acknowledged = true;
     delivery.event_count = event_count;
+    metrics.commit_to_ack(delivery.committed_at.elapsed());
 
     while pending
         .front()
@@ -765,6 +777,31 @@ async fn drain_deliveries(
         apply_delivery_result(result, pending, checkpoint_writer, shared, metrics)?;
     }
     Ok(())
+}
+
+const PERF_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Log cumulative schema-load and commit-to-acknowledgement timings. Periodic
+/// summaries are skipped while idle; the final summary is always logged.
+fn log_perf_summary(metrics: &Metrics, last_deliveries: &mut u64, final_summary: bool) {
+    let summary = metrics.perf_summary();
+    if !final_summary && summary.deliveries == *last_deliveries {
+        return;
+    }
+    *last_deliveries = summary.deliveries;
+    info!(
+        final_summary,
+        events = summary.events,
+        schema_loads = summary.schema_loads,
+        schema_load_p50_us = summary.schema_load_p50_us,
+        schema_load_p95_us = summary.schema_load_p95_us,
+        schema_load_total_ms = summary.schema_load_total_ms,
+        deliveries = summary.deliveries,
+        commit_to_ack_p50_us = summary.commit_to_ack_p50_us,
+        commit_to_ack_p95_us = summary.commit_to_ack_p95_us,
+        commit_to_ack_max_us = summary.commit_to_ack_max_us,
+        "perf summary"
+    );
 }
 
 async fn shutdown_signal() {
