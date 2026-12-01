@@ -1,4 +1,8 @@
-# Binflux
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="Binflux logo" width="96" height="96">
+</p>
+
+<h1 align="center">Binflux</h1>
 
 **Stream every MySQL change to Kafka or HTTP, in order, without losing one.**
 
