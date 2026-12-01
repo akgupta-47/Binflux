@@ -27,6 +27,11 @@ pipeline:
   max_event_bytes: 16777216
   max_transaction_events: 100000
   max_transaction_bytes: 67108864
+  # After a failed delivery (any sink), restart from the last acknowledged checkpoint
+  # this many times in a row before stopping (0 = stop on the first failure).
+  delivery_retries: 0
+  delivery_retry_initial_delay_ms: 1000
+  delivery_retry_max_delay_ms: 30000
 metrics:
   listen_address: 127.0.0.1:9090
 output:
@@ -45,13 +50,14 @@ kafka:
   compression: none        # gzip | lz4 | snappy | zstd
   batch_max_bytes: 16384
   linger_ms: 5
-  # After a failed delivery, restart from the last acknowledged checkpoint
-  # this many times in a row before stopping (0 = stop on the first failure).
-  delivery_retries: 0
-  delivery_retry_initial_delay_ms: 1000
-  delivery_retry_max_delay_ms: 30000
   tls: false
   # For managed brokers, set tls: true and configure SASL as needed.
   # sasl_mechanism: PLAIN
   # sasl_username_env: BINFLUX_KAFKA_USERNAME
   # sasl_password_env: BINFLUX_KAFKA_PASSWORD
+http:
+  # Used with --sink http: one NDJSON POST per committed transaction, 2xx = acknowledged.
+  url: ""
+  timeout_ms: 30000
+  # headers: {X-Source: binflux}
+  # authorization_env: BINFLUX_HTTP_AUTHORIZATION   # e.g. "Bearer <token>"

@@ -8,7 +8,7 @@ use crate::{
         SourceIdentity,
     },
     metrics::Metrics,
-    sink::{Sink, kafka::KafkaSink, stdout::StdoutSink},
+    sink::{Sink, http::HttpSink, kafka::KafkaSink, stdout::StdoutSink},
     source::{self, SharedCheckpoint, SourceMessage},
 };
 use anyhow::{Context, Result, bail};
@@ -276,14 +276,14 @@ impl ResolvedTable {
     }
 }
 
-/// Marks a failed sink delivery, the only error that `kafka.delivery_retries`
+/// Marks a failed sink delivery, the only error that `pipeline.delivery_retries`
 /// restarts from the checkpoint. Its text is the error's top-level message.
 #[derive(Debug)]
 struct DeliveryFailed;
 
 impl std::fmt::Display for DeliveryFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Kafka transaction delivery failed")
+        f.write_str("transaction delivery failed")
     }
 }
 
@@ -296,8 +296,8 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
     } else {
         None
     };
-    let initial_delay = Duration::from_millis(config.kafka.delivery_retry_initial_delay_ms);
-    let max_delay = Duration::from_millis(config.kafka.delivery_retry_max_delay_ms);
+    let initial_delay = Duration::from_millis(config.pipeline.delivery_retry_initial_delay_ms);
+    let max_delay = Duration::from_millis(config.pipeline.delivery_retry_max_delay_ms);
     let mut delay = initial_delay;
     let mut attempts = 0u32;
     loop {
@@ -319,7 +319,7 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
             attempts = 0;
             delay = initial_delay;
         }
-        if attempts >= config.kafka.delivery_retries {
+        if attempts >= config.pipeline.delivery_retries {
             return Err(error);
         }
         attempts += 1;
@@ -327,7 +327,7 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
         warn!(
             error = %format!("{error:#}"),
             attempt = attempts,
-            max_attempts = config.kafka.delivery_retries,
+            max_attempts = config.pipeline.delivery_retries,
             delay_ms = delay.as_millis() as u64,
             "delivery failed; restarting from the last acknowledged checkpoint"
         );
@@ -381,15 +381,20 @@ async fn session(
         ..SchemaCache::default()
     };
     let mut current_file = initial_checkpoint.as_ref().map(|c| c.binlog_file.clone());
-    let sink: Arc<dyn Sink> = if matches!(sink_kind, crate::cli::SinkKind::Kafka) {
+    let sink: Arc<dyn Sink> = match sink_kind {
         // An unreachable broker is a delivery failure too, so it is retried.
-        Arc::new(
+        crate::cli::SinkKind::Kafka => Arc::new(
             KafkaSink::new(&config.kafka, &config.output.schema_topic)
                 .await
                 .context(DeliveryFailed)?,
-        )
-    } else {
-        Arc::new(StdoutSink::new(io::stdout()))
+        ),
+        crate::cli::SinkKind::Http => {
+            if config.http.url.is_empty() {
+                bail!("--sink http requires http.url");
+            }
+            Arc::new(HttpSink::new(&config.http)?)
+        }
+        crate::cli::SinkKind::Stdout => Arc::new(StdoutSink::new(io::stdout())),
     };
     metrics.sink_ready(true);
     let _reader = source::spawn(
@@ -1494,7 +1499,7 @@ mod tests {
         // error and the durable checkpoint must not pass position 100.
         let error = h.ack(1, Err(anyhow::anyhow!("partition 7 rejected the batch"))).await;
         let error = error.unwrap_err();
-        assert!(error.downcast_ref::<DeliveryFailed>().is_some(), "classified for kafka.delivery_retries");
+        assert!(error.downcast_ref::<DeliveryFailed>().is_some(), "classified for pipeline.delivery_retries");
         assert_eq!(h.checkpoint(), Some(100));
         h.writer.flush(&h.metrics).unwrap();
         assert_eq!(checkpoint::load(&h.writer.path).unwrap().unwrap().binlog_position, 100);

@@ -68,4 +68,5 @@ pub enum CheckpointCommand {
 pub enum SinkKind {
     Stdout,
     Kafka,
+    Http,
 }

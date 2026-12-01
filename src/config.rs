@@ -13,6 +13,32 @@ pub struct Config {
     pub metrics: MetricsConfig,
     pub kafka: KafkaConfig,
     pub output: OutputConfig,
+    pub http: HttpConfig,
+}
+
+/// HTTP sink (`--sink http`): one POST per committed transaction.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HttpConfig {
+    /// Endpoint receiving `application/x-ndjson` POSTs.
+    pub url: String,
+    /// Whole-request deadline; a timeout is a failed delivery.
+    pub timeout_ms: u64,
+    /// Extra request headers (do not put secrets here; use authorization_env).
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Environment variable holding the full Authorization header value.
+    pub authorization_env: Option<String>,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            timeout_ms: 30_000,
+            headers: Default::default(),
+            authorization_env: None,
+        }
+    }
 }
 
 /// Row event envelope. `full` (the default) is the documented envelope with
@@ -104,6 +130,11 @@ pub struct PipelineConfig {
     pub max_event_bytes: usize,
     pub max_transaction_events: usize,
     pub max_transaction_bytes: usize,
+    /// After a failed transaction delivery (any sink), restart the session from
+    /// the last acknowledged checkpoint up to this many times in a row (0 = stop).
+    pub delivery_retries: u32,
+    pub delivery_retry_initial_delay_ms: u64,
+    pub delivery_retry_max_delay_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -128,11 +159,6 @@ pub struct KafkaConfig {
     pub batch_max_bytes: usize,
     /// How long a partition batch waits for more records before it is sent.
     pub linger_ms: u64,
-    /// After a failed transaction delivery, restart the Kafka session from the
-    /// last acknowledged checkpoint up to this many times in a row (0 = stop).
-    pub delivery_retries: u32,
-    pub delivery_retry_initial_delay_ms: u64,
-    pub delivery_retry_max_delay_ms: u64,
     pub tls: bool,
     pub sasl_mechanism: Option<String>,
     pub sasl_username_env: Option<String>,
@@ -151,9 +177,6 @@ impl Default for KafkaConfig {
             compression: "none".into(),
             batch_max_bytes: 16 * 1024,
             linger_ms: 5,
-            delivery_retries: 0,
-            delivery_retry_initial_delay_ms: 1_000,
-            delivery_retry_max_delay_ms: 30_000,
             tls: false,
             sasl_mechanism: None,
             sasl_username_env: None,
@@ -211,6 +234,9 @@ impl Default for PipelineConfig {
             max_event_bytes: 16 * 1024 * 1024,
             max_transaction_events: 100_000,
             max_transaction_bytes: 64 * 1024 * 1024,
+            delivery_retries: 0,
+            delivery_retry_initial_delay_ms: 1_000,
+            delivery_retry_max_delay_ms: 30_000,
         }
     }
 }
@@ -308,10 +334,19 @@ impl Config {
         if self.kafka.linger_ms > 1_000 {
             bail!("kafka.linger_ms must be at most 1000");
         }
-        if self.kafka.delivery_retry_initial_delay_ms == 0
-            || self.kafka.delivery_retry_max_delay_ms < self.kafka.delivery_retry_initial_delay_ms
+        if self.pipeline.delivery_retry_initial_delay_ms == 0
+            || self.pipeline.delivery_retry_max_delay_ms < self.pipeline.delivery_retry_initial_delay_ms
         {
-            bail!("kafka.delivery_retry_initial_delay_ms must be nonzero and not exceed delivery_retry_max_delay_ms");
+            bail!("pipeline.delivery_retry_initial_delay_ms must be nonzero and not exceed delivery_retry_max_delay_ms");
+        }
+        if !self.http.url.is_empty() {
+            let url = Url::parse(&self.http.url).context("http.url is not a valid URL")?;
+            if !matches!(url.scheme(), "http" | "https") {
+                bail!("http.url must use http or https");
+            }
+        }
+        if self.http.timeout_ms == 0 {
+            bail!("http.timeout_ms must be nonzero");
         }
         let schema_topic = &self.output.schema_topic;
         if self.output.compact()

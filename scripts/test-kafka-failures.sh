@@ -4,7 +4,7 @@
 #   2. a transaction split across topics where one produce fails: no checkpoint,
 #      and a restart after the fix delivers every row (at-least-once)
 #   3. broker outage mid-stream: fail-stop without checkpointing, then no loss
-#   4. same outage with kafka.delivery_retries: binflux keeps restarting from the
+#   4. same outage with pipeline.delivery_retries: binflux keeps restarting from the
 #      checkpoint on its own and delivers everything once the broker is back
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -42,7 +42,7 @@ write_config() { # TOPIC_TEMPLATE PARTITION_BY [DELIVERY_RETRIES]
     -e "s#^  delivery_retry_initial_delay_ms: 1000#  delivery_retry_initial_delay_ms: 500#" \
     -e "s#^  delivery_retry_max_delay_ms: 30000#  delivery_retry_max_delay_ms: 2000#" \
     binflux.example.yaml > "$config"
-  grep -q "^  delivery_retries: ${3:-0}$" "$config" || { echo "config template lacks kafka.delivery_retries" >&2; exit 1; }
+  grep -q "^  delivery_retries: ${3:-0}$" "$config" || { echo "config template lacks pipeline.delivery_retries" >&2; exit 1; }
 }
 
 "${compose[@]}" up -d --build --wait
@@ -147,7 +147,7 @@ start_binflux "$tmpdir/3.log"
 before=$(checkpoint_position)
 "${compose[@]}" stop redpanda >/dev/null
 mysql_exec 'START TRANSACTION; INSERT INTO kf_a VALUES (2000, "outage-1"), (2001, "outage-2"), (2002, "outage-3"); COMMIT;'
-expect_binflux_failure "$tmpdir/3.log" 'Kafka transaction delivery failed'
+expect_binflux_failure "$tmpdir/3.log" 'transaction delivery failed'
 [[ "$(checkpoint_position)" == "$before" ]] || { echo "checkpoint advanced while the broker was down" >&2; exit 1; }
 "${compose[@]}" start redpanda >/dev/null
 "${compose[@]}" up -d --wait redpanda >/dev/null

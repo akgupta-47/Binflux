@@ -52,6 +52,10 @@ Binflux keeps up to `pipeline.max_in_flight_transactions` source transactions aw
 
 TLS uses the bundled WebPKI root set when `kafka.tls: true`. SASL supports `PLAIN`, `SCRAM-SHA-256`, and `SCRAM-SHA-512`; credentials are read from the configured environment variable names, and SASL requires TLS. OAuth and custom Kafka CA bundles are not supported yet. Hash partitioning preserves per-key order, but events in one MySQL transaction may span Kafka partitions; Binflux waits for all relevant produce acknowledgements before updating its checkpoint. See the [Maxwell comparison](docs/maxwell-comparison.md) for adopted Kafka patterns and the next reliability work.
 
+## HTTP sink
+
+`binflux run --config binflux.yaml --sink http` POSTs each committed transaction to `http.url` as one `application/x-ndjson` request. In compact output, schema records come first, then one row event per line. Transactions with no emitted rows, such as filtered tables or DDL, send no request. A 2xx response is the acknowledgement. Any other status, a connection error, or exceeding `http.timeout_ms` (default 30 s) fails the delivery, which stops Binflux, or restarts it from the checkpoint under `pipeline.delivery_retries`. Requests are sent one transaction at a time, in source order. The `Binflux-First-Event-Id`, `Binflux-Last-Event-Id` and `Binflux-Event-Count` headers are stable across replays, so receivers can use them to deduplicate at-least-once deliveries. `http.headers` adds fixed headers. `http.authorization_env` names an environment variable holding the `Authorization` value, so secrets stay out of the YAML file.
+
 The protocol adapter is vendored under `vendor/mysql-binlog-connector-rust` because upstream's rustls implementation accepted any server certificate. Binflux uses a local patch that validates certificates using web roots or `source.tls_ca_cert`. See [the architecture proposal](docs/architecture-proposal.md) and [delivery guarantees](docs/delivery-guarantees.md).
 
 ## Integration test
