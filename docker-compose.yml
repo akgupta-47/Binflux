@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: docker/mysql.Dockerfile
+      args:
+        MYSQL_IMAGE: ${BINFLUX_MYSQL_IMAGE:-mysql:8.4}
     environment:
       MYSQL_ROOT_PASSWORD: root-test-only
       MYSQL_DATABASE: shop
