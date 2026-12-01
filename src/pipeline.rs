@@ -2,6 +2,7 @@ use crate::{
     checkpoint::{self, Checkpoint},
     checkpoint_lock::CheckpointLock,
     config::Config,
+    filter::Filters,
     event::{
         self, CdcEvent, ColumnSchema, EventPosition, EventSchema, Operation, SchemaRecord,
         SourceIdentity,
@@ -140,6 +141,7 @@ impl CheckpointWriter {
 /// schema change that DDL detection missed still forces a reload.
 #[derive(Default)]
 struct SchemaCache {
+    filters: Filters,
     tables: HashMap<(String, String), CachedSchema>,
     /// Schema versions already handed to the sink in compact output (this run).
     published: HashSet<String>,
@@ -149,7 +151,18 @@ struct CachedSchema {
     column_types: Vec<u8>,
     column_metas: Vec<u16>,
     null_bits: Vec<bool>,
+    schema: TableSchema,
+}
+
+/// A table's decoded columns plus what is emitted after `exclude_columns`.
+#[derive(Clone)]
+struct TableSchema {
+    /// Every column, in binlog order: used to decode row images.
     columns: Arc<Vec<ColumnSchema>>,
+    /// Emitted columns: embedded in rows, sent as schema records, used for keys.
+    output: Arc<Vec<ColumnSchema>>,
+    /// Per-column emit flags; `None` when every column is emitted.
+    mask: Option<Arc<Vec<bool>>>,
     version: String,
 }
 
@@ -192,29 +205,50 @@ impl SchemaCache {
         pool: &Pool,
         map: &TableMapEvent,
         metrics: &Metrics,
-    ) -> Result<(Arc<Vec<ColumnSchema>>, String)> {
+    ) -> Result<TableSchema> {
         let key = (map.database_name.clone(), map.table_name.clone());
         if let Some(cached) = self.tables.get(&key)
             && cached.matches(map)
         {
-            return Ok((cached.columns.clone(), cached.version.clone()));
+            return Ok(cached.schema.clone());
         }
         metrics.schema_version_seen();
         let started = Instant::now();
         let (columns, version) = load_schema(pool, map).await?;
-        let columns = Arc::new(columns);
         metrics.schema_load(started.elapsed());
+        let selection = self
+            .filters
+            .select_columns(&map.database_name, &map.table_name, &columns);
+        if !selection.kept_primary_keys.is_empty() {
+            warn!(
+                database = %map.database_name,
+                table = %map.table_name,
+                columns = ?selection.kept_primary_keys,
+                "source.exclude_columns matches primary-key columns; they are kept"
+            );
+        }
+        let output = match &selection.mask {
+            Some(mask) => Arc::new(
+                columns.iter().zip(mask).filter(|(_, keep)| **keep).map(|(c, _)| c.clone()).collect(),
+            ),
+            None => Arc::new(columns.clone()),
+        };
+        let schema = TableSchema {
+            columns: Arc::new(columns),
+            output,
+            mask: selection.mask.map(Arc::new),
+            version,
+        };
         self.tables.insert(
             key,
             CachedSchema {
                 column_types: map.column_types.clone(),
                 column_metas: map.column_metas.clone(),
                 null_bits: map.null_bits.clone(),
-                columns: columns.clone(),
-                version: version.clone(),
+                schema: schema.clone(),
             },
         );
-        Ok((columns, version))
+        Ok(schema)
     }
 }
 
@@ -223,7 +257,23 @@ struct ResolvedTable {
     database: String,
     table: String,
     columns: Option<Arc<Vec<ColumnSchema>>>,
+    output: Option<Arc<Vec<ColumnSchema>>>,
+    mask: Option<Arc<Vec<bool>>>,
     schema_version: Option<String>,
+}
+
+impl ResolvedTable {
+    /// The binlog's present-column bitmap with excluded columns cleared.
+    fn emitted<'a>(&self, included: &'a [bool]) -> std::borrow::Cow<'a, [bool]> {
+        match &self.mask {
+            Some(mask) => included.iter().zip(mask.iter()).map(|(a, b)| *a && *b).collect(),
+            None => std::borrow::Cow::Borrowed(included),
+        }
+    }
+
+    fn output(&self) -> Result<&Arc<Vec<ColumnSchema>>> {
+        self.output.as_ref().context("included table has no output schema")
+    }
 }
 
 /// Marks a failed sink delivery, the only error that `kafka.delivery_retries`
@@ -326,7 +376,10 @@ async fn session(
     let (tx, mut rx) = mpsc::channel(config.pipeline.channel_capacity);
     let mut transaction = Transaction::new();
     let mut table_maps: HashMap<u64, ResolvedTable> = HashMap::new();
-    let mut schema_cache = SchemaCache::default();
+    let mut schema_cache = SchemaCache {
+        filters: Filters::new(&config.source)?,
+        ..SchemaCache::default()
+    };
     let mut current_file = initial_checkpoint.as_ref().map(|c| c.binlog_file.clone());
     let sink: Arc<dyn Sink> = if matches!(sink_kind, crate::cli::SinkKind::Kafka) {
         // An unreachable broker is a delivery failure too, so it is retried.
@@ -600,17 +653,14 @@ async fn process_event(
             }
         }
         EventData::TableMap(map) => {
-            let included = config.source.include_databases.is_empty()
-                || config
-                    .source
-                    .include_databases
-                    .iter()
-                    .any(|db| db == &map.database_name);
-            let (columns, schema_version) = if included {
-                let (columns, version) = schema_cache.resolve(pool, &map, metrics).await?;
-                (Some(columns), Some(version))
+            let included = schema_cache
+                .filters
+                .table_included(&map.database_name, &map.table_name);
+            let (columns, output, mask, schema_version) = if included {
+                let schema = schema_cache.resolve(pool, &map, metrics).await?;
+                (Some(schema.columns), Some(schema.output), schema.mask, Some(schema.version))
             } else {
-                (None, None)
+                (None, None, None, None)
             };
             if let Some(cols) = &columns
                 && cols.len() != map.column_types.len()
@@ -629,6 +679,8 @@ async fn process_event(
                     database: map.database_name,
                     table: map.table_name,
                     columns,
+                    output,
+                    mask,
                     schema_version,
                 },
             );
@@ -640,9 +692,9 @@ async fn process_event(
                 .context("row event has no preceding table-map metadata")?;
             if let Some(schema) = &table.columns {
                 for (row_ordinal, row) in rows.rows.into_iter().enumerate() {
-                    let after = event::row(&row.column_values, &rows.included_columns, schema)?;
+                    let after = event::row(&row.column_values, &table.emitted(&rows.included_columns), schema)?;
                     let position = event_pos()?;
-                    schema_cache.note_use(config, transaction, table, schema)?;
+                    schema_cache.note_use(config, transaction, table, table.output()?)?;
                     append_event(
                         config,
                         transaction,
@@ -667,7 +719,7 @@ async fn process_event(
                                 .clone()
                                 .context("included table has no schema version")?,
                             schema: EventSchema {
-                                columns: schema.clone(),
+                                columns: table.output()?.clone(),
                                 embedded: !config.output.compact(),
                             },
                             position: config.output.include_position().then_some(position),
@@ -686,17 +738,23 @@ async fn process_event(
                 .context("row event has no preceding table-map metadata")?;
             if let Some(schema) = &table.columns {
                 for (row_ordinal, (before, after)) in rows.rows.into_iter().enumerate() {
-                    let before =
-                        event::row(&before.column_values, &rows.included_columns_before, schema)?;
-                    let after =
-                        event::row(&after.column_values, &rows.included_columns_after, schema)?;
+                    let before = event::row(
+                        &before.column_values,
+                        &table.emitted(&rows.included_columns_before),
+                        schema,
+                    )?;
+                    let after = event::row(
+                        &after.column_values,
+                        &table.emitted(&rows.included_columns_after),
+                        schema,
+                    )?;
                     let before = if config.output.compact() {
                         event::changed_columns(before, &after)
                     } else {
                         before
                     };
                     let position = event_pos()?;
-                    schema_cache.note_use(config, transaction, table, schema)?;
+                    schema_cache.note_use(config, transaction, table, table.output()?)?;
                     append_event(
                         config,
                         transaction,
@@ -721,7 +779,7 @@ async fn process_event(
                                 .clone()
                                 .context("included table has no schema version")?,
                             schema: EventSchema {
-                                columns: schema.clone(),
+                                columns: table.output()?.clone(),
                                 embedded: !config.output.compact(),
                             },
                             position: config.output.include_position().then_some(position),
@@ -740,9 +798,9 @@ async fn process_event(
                 .context("row event has no preceding table-map metadata")?;
             if let Some(schema) = &table.columns {
                 for (row_ordinal, row) in rows.rows.into_iter().enumerate() {
-                    let before = event::row(&row.column_values, &rows.included_columns, schema)?;
+                    let before = event::row(&row.column_values, &table.emitted(&rows.included_columns), schema)?;
                     let position = event_pos()?;
-                    schema_cache.note_use(config, transaction, table, schema)?;
+                    schema_cache.note_use(config, transaction, table, table.output()?)?;
                     append_event(
                         config,
                         transaction,
@@ -767,7 +825,7 @@ async fn process_event(
                                 .clone()
                                 .context("included table has no schema version")?,
                             schema: EventSchema {
-                                columns: schema.clone(),
+                                columns: table.output()?.clone(),
                                 embedded: !config.output.compact(),
                             },
                             position: config.output.include_position().then_some(position),
@@ -1117,6 +1175,8 @@ mod tests {
             database: "d".into(),
             table: "t".into(),
             columns: Some(columns.clone()),
+            output: Some(columns.clone()),
+            mask: None,
             schema_version: Some("sha256:v1".into()),
         };
         let mut cache = SchemaCache::default();
@@ -1158,8 +1218,12 @@ mod tests {
             column_types: map.column_types.clone(),
             column_metas: map.column_metas.clone(),
             null_bits: map.null_bits.clone(),
-            columns: Arc::new(Vec::new()),
-            version: "sha256:x".into(),
+            schema: TableSchema {
+                columns: Arc::new(Vec::new()),
+                output: Arc::new(Vec::new()),
+                mask: None,
+                version: "sha256:x".into(),
+            },
         };
         // A new table id for the same table (every statement gets one) still hits.
         assert!(cached.matches(&TableMapEvent { table_id: 8, ..map.clone() }));

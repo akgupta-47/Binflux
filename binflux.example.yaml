@@ -13,6 +13,10 @@ source:
   retry_reset_after_ms: 60000
   include_databases:
     - shop
+  # Optional table/column filters, `*` is a wildcard within a name:
+  # include_tables: ["shop.*"]                 # database.table; empty = all tables
+  # exclude_tables: ["shop.*_tmp"]             # applied after include_tables
+  # exclude_columns: ["shop.users.password*"]  # database.table.column; primary keys are always kept
 checkpoint:
   path: ./data/checkpoint.json
   flush_interval_ms: 1000

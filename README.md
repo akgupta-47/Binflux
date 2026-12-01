@@ -17,7 +17,7 @@ binflux run --config binflux.yaml --sink stdout
 
 The replication account needs `REPLICATION SLAVE` (or its server-version equivalent) and read access to `information_schema.columns`. The source must have binary logging enabled with `binlog_format=ROW`. TLS is required. Binflux verifies the server certificate against platform roots by default; set `source.tls_ca_cert` to a PEM CA bundle for a private CA. The replication reader and metadata client both verify certificates and host names. Passwords are read from the configured environment variable and never logged.
 
-With no checkpoint or explicit initial position, Binflux starts at the current end of the source binary log. It does not take an initial snapshot. The example configuration captures only the `shop` database. `include_databases: []` captures all databases.
+With no checkpoint or explicit initial position, Binflux starts at the current end of the source binary log. It does not take an initial snapshot. The example configuration captures only the `shop` database. `include_databases: []` captures all databases. Within the included databases, `source.include_tables` and `source.exclude_tables` select tables by `database.table` pattern (`*` matches any run of characters within a name; exclusion wins). `source.exclude_columns` removes columns by `database.table.column` pattern from `before`/`after` images and from the emitted schema. Primary-key columns are never removed, because Kafka keys and partitioning depend on them, so a pattern that matches one is logged and ignored for that column. `schema_version` still fingerprints the full source table. DDL handling is per database, so DDL on an excluded table in an included database is still subject to the DDL rules below.
 
 ## Commands
 

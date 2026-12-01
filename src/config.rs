@@ -72,6 +72,13 @@ pub struct SourceConfig {
     pub initial_file: Option<String>,
     pub initial_position: Option<u32>,
     pub include_databases: Vec<String>,
+    /// `database.table` patterns (`*` wildcard). Empty: every table of the included databases.
+    pub include_tables: Vec<String>,
+    /// `database.table` patterns removed after `include_tables`.
+    pub exclude_tables: Vec<String>,
+    /// `database.table.column` patterns removed from row images and emitted
+    /// schemas. Primary-key columns are always kept.
+    pub exclude_columns: Vec<String>,
     pub retry_initial_delay_ms: u64,
     pub retry_max_delay_ms: u64,
     /// Maximum retries after the initial connection attempt; 0 means unlimited.
@@ -177,6 +184,9 @@ impl Default for SourceConfig {
             initial_file: None,
             initial_position: None,
             include_databases: Vec::new(),
+            include_tables: Vec::new(),
+            exclude_tables: Vec::new(),
+            exclude_columns: Vec::new(),
             retry_initial_delay_ms: 1_000,
             retry_max_delay_ms: 30_000,
             retry_max_attempts: 0,
@@ -223,6 +233,7 @@ impl Config {
         if self.source.server_id == 0 {
             bail!("source.server_id must be nonzero");
         }
+        crate::filter::Filters::new(&self.source)?;
         if self.pipeline.max_in_flight_transactions == 0 {
             bail!("pipeline.max_in_flight_transactions must be at least 1");
         }
