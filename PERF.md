@@ -67,6 +67,29 @@ parity with Maxwell's `output_binlog_position=true`), `kafka.compression: lz4`, 
 524288`, and `kafka.partition_by: database` to match Maxwell's default. Use `primary_key` on both engines
 when per-row ordering across partitions is what you want to measure.
 
+## Throughput ceiling
+
+The bench numbers above are all limited by the writer and the disk: binflux keeps up with every writer
+the bench can produce. To find binflux's own limit, `cdc-bench/scripts/ceiling.sh` first generates a
+binlog backlog of 300,000 row updates with no CDC engine running. It then starts binflux at the beginning
+of the backlog (`source.initial_file` / `initial_position`) and times the drain from the first delivered
+event to the last. Nothing else writes during the drain. binflux is limited to 2 CPUs in the bench
+compose file. Commit `107cf11`, compact output.
+
+| Sink | Run | events/s | drain | binflux CPU |
+|---|---:|---:|---:|---|
+| stdout → /dev/null | 1001 | 87,162 | 3.4 s | ~1.6 cores |
+| stdout → /dev/null | 1003 | 91,950 | 3.2 s | ~1.6 cores |
+| Kafka, lz4, `primary_key` over 12 partitions | 1002 | 17,549 | 16.8 s | 1.7–2.0 cores (at its limit) |
+| Kafka, lz4, `primary_key` over 12 partitions | 1004 | 18,917 | 15.6 s | 1.8–2.1 cores (at its limit) |
+
+This is about 30x (stdout) and 6x (Kafka) the ~3,000 events/s the bench workload produces. At the Kafka
+ceiling, binflux is CPU-bound, and each event costs about 5x more CPU than with stdout. The extra work is
+per-record: building the primary-key JSON key, hashing it for the partition, building the header map,
+and one produce future per record. That is the next optimization target if workloads ever approach
+~18k events/s. 2.3a (serializing once) showed no gain only because the bench never came near this limit;
+it is worth re-measuring with `ceiling.sh`.
+
 ## Debezium comparison
 
 Debezium keys each message by primary key, so it is compared against binflux with `partition_by:
