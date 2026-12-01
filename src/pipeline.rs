@@ -281,11 +281,12 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
     let mut pending_deliveries = VecDeque::new();
     let mut next_delivery_sequence = 0usize;
     let mut planned_checkpoint = initial_checkpoint;
-    let max_in_flight_transactions = if matches!(sink_kind, crate::cli::SinkKind::Kafka) {
-        config.pipeline.max_in_flight_transactions
-    } else {
-        1
-    };
+    let (max_in_flight_transactions, max_in_flight_records) =
+        if matches!(sink_kind, crate::cli::SinkKind::Kafka) {
+            (config.pipeline.max_in_flight_transactions, config.pipeline.max_in_flight_records)
+        } else {
+            (1, usize::MAX)
+        };
 
     loop {
         tokio::select! {
@@ -305,7 +306,7 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
             result = delivery_tasks.join_next(), if !delivery_tasks.is_empty() => {
                 apply_delivery_result(result, &mut pending_deliveries, &mut checkpoint_writer, &shared, &metrics)?;
             }
-            message = rx.recv(), if pending_deliveries.len() < max_in_flight_transactions => {
+            message = rx.recv(), if in_flight_allows_more(&pending_deliveries, max_in_flight_transactions, max_in_flight_records) => {
                 let Some(message) = message else { break; };
                 match message {
                     SourceMessage::Started { file, position } => {
@@ -879,6 +880,22 @@ fn apply_delivery_result(
     Ok(())
 }
 
+/// Admit more source messages only while both in-flight limits have room. The
+/// checkpoint still advances strictly in order through acknowledged entries.
+fn in_flight_allows_more(
+    pending: &VecDeque<PendingDelivery>,
+    max_transactions: usize,
+    max_records: usize,
+) -> bool {
+    pending.len() < max_transactions
+        && pending
+            .iter()
+            .filter(|delivery| !delivery.acknowledged)
+            .map(|delivery| delivery.event_count)
+            .sum::<usize>()
+            < max_records
+}
+
 async fn drain_deliveries(
     delivery_tasks: &mut JoinSet<Result<(usize, usize)>>,
     pending: &mut VecDeque<PendingDelivery>,
@@ -1021,6 +1038,25 @@ fn has_top_level_comma(sql: &str) -> bool {
 mod tests {
     use super::*;
     use mysql_binlog_connector_rust::event::event_header::EventHeader;
+
+    #[test]
+    fn in_flight_limit_counts_unacknowledged_records() {
+        let delivery = |event_count, acknowledged| PendingDelivery {
+            sequence: 0,
+            checkpoint: Checkpoint { binlog_file: "b".into(), binlog_position: 4, gtid: None, gtid_set: None },
+            event_count,
+            acknowledged,
+            committed_at: Instant::now(),
+        };
+        let mut pending = VecDeque::new();
+        assert!(in_flight_allows_more(&pending, 2, 100));
+        pending.push_back(delivery(250, false)); // one oversized transaction is admitted alone
+        assert!(!in_flight_allows_more(&pending, 10, 100));
+        pending[0].acknowledged = true; // acknowledged but waiting behind nothing: no longer counted
+        assert!(in_flight_allows_more(&pending, 10, 100));
+        pending.push_back(delivery(10, false));
+        assert!(!in_flight_allows_more(&pending, 2, 100), "transaction limit still applies");
+    }
 
     #[test]
     fn compact_output_attaches_each_schema_version_once_until_cleared() {

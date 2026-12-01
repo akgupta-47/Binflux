@@ -93,6 +93,10 @@ pub struct PipelineConfig {
     pub channel_capacity: usize,
     /// Maximum committed source transactions awaiting sink acknowledgements.
     pub max_in_flight_transactions: usize,
+    /// Maximum row events in committed transactions awaiting sink
+    /// acknowledgements. A single larger transaction is still admitted when
+    /// nothing else is in flight.
+    pub max_in_flight_records: usize,
     pub max_buffered_bytes: usize,
     pub max_event_bytes: usize,
     pub max_transaction_events: usize,
@@ -187,8 +191,9 @@ impl Default for CheckpointConfig {
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
-            channel_capacity: 8,
-            max_in_flight_transactions: 8,
+            channel_capacity: 4096,
+            max_in_flight_transactions: 1000,
+            max_in_flight_records: 10_000,
             max_buffered_bytes: 32 * 1024 * 1024,
             max_event_bytes: 16 * 1024 * 1024,
             max_transaction_events: 100_000,
@@ -215,8 +220,8 @@ impl Config {
         if self.source.server_id == 0 {
             bail!("source.server_id must be nonzero");
         }
-        if self.pipeline.max_in_flight_transactions == 0 {
-            bail!("pipeline.max_in_flight_transactions must be at least 1");
+        if self.pipeline.max_in_flight_transactions == 0 || self.pipeline.max_in_flight_records == 0 {
+            bail!("pipeline.max_in_flight_transactions and max_in_flight_records must be at least 1");
         }
         if self.source.username.is_empty() {
             bail!("source.username must not be empty");
