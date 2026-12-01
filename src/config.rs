@@ -115,6 +115,12 @@ pub struct KafkaConfig {
     pub partition: i32,
     pub partition_by: String,
     pub message_timeout_ms: u64,
+    /// Record-batch compression: none (default), gzip, lz4, snappy or zstd.
+    pub compression: String,
+    /// Target uncompressed size of one partition's produce batch.
+    pub batch_max_bytes: usize,
+    /// How long a partition batch waits for more records before it is sent.
+    pub linger_ms: u64,
     pub tls: bool,
     pub sasl_mechanism: Option<String>,
     pub sasl_username_env: Option<String>,
@@ -130,6 +136,9 @@ impl Default for KafkaConfig {
             partition: 0,
             partition_by: "fixed".into(),
             message_timeout_ms: 30_000,
+            compression: "none".into(),
+            batch_max_bytes: 16 * 1024,
+            linger_ms: 5,
             tls: false,
             sasl_mechanism: None,
             sasl_username_env: None,
@@ -267,6 +276,18 @@ impl Config {
             .replace("%{table}", "");
         if topic_pattern.contains("%{") || topic_pattern.contains('}') {
             bail!("kafka.topic supports only the %{{database}} and %{{table}} substitutions");
+        }
+        if !matches!(
+            self.kafka.compression.to_ascii_lowercase().as_str(),
+            "none" | "gzip" | "lz4" | "snappy" | "zstd"
+        ) {
+            bail!("kafka.compression must be none, gzip, lz4, snappy, or zstd");
+        }
+        if !(1024..=16 * 1024 * 1024).contains(&self.kafka.batch_max_bytes) {
+            bail!("kafka.batch_max_bytes must be between 1 KiB and 16 MiB");
+        }
+        if self.kafka.linger_ms > 1_000 {
+            bail!("kafka.linger_ms must be at most 1000");
         }
         let schema_topic = &self.output.schema_topic;
         if self.output.compact()

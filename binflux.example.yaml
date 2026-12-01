@@ -38,6 +38,9 @@ kafka:
   partition: 0
   partition_by: fixed
   message_timeout_ms: 30000
+  compression: none        # gzip | lz4 | snappy | zstd
+  batch_max_bytes: 16384
+  linger_ms: 5
   tls: false
   # For managed brokers, set tls: true and configure SASL as needed.
   # sasl_mechanism: PLAIN

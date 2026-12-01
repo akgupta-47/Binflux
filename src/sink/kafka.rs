@@ -8,7 +8,7 @@ use futures::future::join_all;
 use rskafka::{
     client::{
         Client, ClientBuilder, Credentials, SaslConfig,
-        partition::UnknownTopicHandling,
+        partition::{Compression, UnknownTopicHandling},
         producer::{
             BatchProducerBuilder,
             aggregator::{Aggregator, RecordAggregatorStatusDeaggregator, TryPush},
@@ -40,6 +40,9 @@ pub struct KafkaSink {
     partition_id: i32,
     partition_by: String,
     timeout: Duration,
+    compression: Compression,
+    batch_max_bytes: usize,
+    linger: Duration,
 }
 
 struct PartitionWrite {
@@ -165,6 +168,16 @@ impl KafkaSink {
             partition_id: config.partition,
             partition_by: config.partition_by.clone(),
             timeout: Duration::from_millis(config.message_timeout_ms),
+            compression: match config.compression.to_ascii_lowercase().as_str() {
+                "none" => Compression::NoCompression,
+                "gzip" => Compression::Gzip,
+                "lz4" => Compression::Lz4,
+                "snappy" => Compression::Snappy,
+                "zstd" => Compression::Zstd,
+                other => bail!("unsupported kafka.compression {other:?}"),
+            },
+            batch_max_bytes: config.batch_max_bytes,
+            linger: Duration::from_millis(config.linger_ms),
         })
     }
 
@@ -231,8 +244,9 @@ impl KafkaSink {
         let topic_name = topic.to_owned();
         let producer = Arc::new(
             BatchProducerBuilder::new(partition)
-                .with_linger(Duration::from_millis(5))
-                .build(KafkaBatchAggregator::new(16 * 1024)),
+                .with_linger(self.linger)
+                .with_compression(self.compression)
+                .build(KafkaBatchAggregator::new(self.batch_max_bytes)),
         );
         tokio::spawn(async move {
             while let Some(write) = receiver.recv().await {
