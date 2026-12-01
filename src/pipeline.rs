@@ -3,7 +3,7 @@ use crate::{
     checkpoint_lock::CheckpointLock,
     config::Config,
     event::{
-        self, CdcEvent, ColumnSchema, EventPosition, EventSchema, Operation, SchemaRecord,
+        self, CdcEvent, ColumnSchema, EncodedEvent, EventPosition, EventSchema, Operation, SchemaRecord,
         SourceIdentity,
     },
     metrics::Metrics,
@@ -31,7 +31,7 @@ struct Transaction {
     active: bool,
     gtid: Option<String>,
     gtid_set: Option<String>,
-    events: Vec<CdcEvent>,
+    events: Vec<EncodedEvent>,
     /// Schema records (compact output) first referenced by this transaction.
     schemas: Vec<SchemaRecord>,
     bytes: usize,
@@ -782,7 +782,8 @@ fn require_transaction(transaction: &Transaction) -> Result<()> {
 }
 
 fn append_event(config: &Config, tx: &mut Transaction, event: CdcEvent) -> Result<()> {
-    let bytes = serde_json::to_vec(&event)?.len();
+    let event = EncodedEvent::new(event)?;
+    let bytes = event.json.len();
     if tx.events.len() + 1 > config.pipeline.max_transaction_events {
         bail!("transaction exceeds max_transaction_events; no checkpoint advanced");
     }
@@ -830,7 +831,7 @@ async fn commit(
     *next_delivery_sequence = next_delivery_sequence.wrapping_add(1);
     let sink = sink.clone();
     delivery_tasks.spawn(async move {
-        sink.write_transaction(sequence, &schemas, &events).await?;
+        sink.write_transaction(sequence, &schemas, events).await?;
         sink.flush().await?;
         Ok((sequence, event_count))
     });
@@ -1093,11 +1094,12 @@ mod tests {
             &self,
             _sequence: usize,
             _schemas: &[SchemaRecord],
-            events: &[CdcEvent],
+            events: Vec<EncodedEvent>,
         ) -> Result<()> {
             let mut bytes = self.bytes.lock().unwrap();
             for event in events {
-                bytes.extend(serde_json::to_vec(event)?);
+                assert_eq!(event.json, serde_json::to_vec(&event.event)?);
+                bytes.extend(event.json);
                 bytes.push(b'\n');
             }
             Ok(())
