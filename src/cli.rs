@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[command(
     name = "binflux",
     version,
-    about = "MySQL change data capture to stdout or Kafka"
+    about = "MySQL change data capture to stdout, Kafka or HTTP"
 )]
 pub struct Cli {
     #[command(subcommand)]
