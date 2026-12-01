@@ -137,7 +137,7 @@ pub struct PipelineConfig {
     pub delivery_retry_max_delay_ms: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetricsConfig {
     /// Optional Prometheus HTTP bind address. Keep this on localhost unless protected externally.
@@ -181,14 +181,6 @@ impl Default for KafkaConfig {
             sasl_mechanism: None,
             sasl_username_env: None,
             sasl_password_env: None,
-        }
-    }
-}
-
-impl Default for MetricsConfig {
-    fn default() -> Self {
-        Self {
-            listen_address: None,
         }
     }
 }

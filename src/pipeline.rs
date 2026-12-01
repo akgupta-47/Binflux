@@ -901,6 +901,9 @@ async fn process_event(
     Ok(())
 }
 
+/// information_schema.columns: name, column type, charset, data type, key.
+type SchemaRow = (String, String, Option<String>, String, Option<String>);
+
 async fn load_schema(pool: &Pool, map: &TableMapEvent) -> Result<(Vec<ColumnSchema>, String)> {
     let mut conn = pool.get_conn().await.with_context(|| {
         format!(
@@ -908,7 +911,7 @@ async fn load_schema(pool: &Pool, map: &TableMapEvent) -> Result<(Vec<ColumnSche
             map.database_name, map.table_name
         )
     })?;
-    let rows: Vec<(String, String, Option<String>, String, Option<String>)> = conn.exec(
+    let rows: Vec<SchemaRow> = conn.exec(
         "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME, DATA_TYPE, COLUMN_KEY FROM information_schema.columns WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
         (&map.database_name, &map.table_name),
     ).await.with_context(|| format!("querying schema for {}.{}", map.database_name, map.table_name))?;

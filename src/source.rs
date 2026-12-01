@@ -193,21 +193,6 @@ fn retry_delay(initial_ms: u64, max_ms: u64, retry_index: u32) -> Duration {
     Duration::from_millis(initial_ms.saturating_mul(multiplier as u64).min(max_ms))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::retry_delay;
-    use std::time::Duration;
-
-    #[test]
-    fn retry_backoff_doubles_and_caps() {
-        assert_eq!(retry_delay(500, 3_000, 0), Duration::from_millis(500));
-        assert_eq!(retry_delay(500, 3_000, 1), Duration::from_millis(1_000));
-        assert_eq!(retry_delay(500, 3_000, 2), Duration::from_millis(2_000));
-        assert_eq!(retry_delay(500, 3_000, 3), Duration::from_millis(3_000));
-        assert_eq!(retry_delay(500, 3_000, 20), Duration::from_millis(3_000));
-    }
-}
-
 pub async fn check(config: &Config) -> Result<()> {
     let pool = query_pool(config)?;
     let mut conn = pool.get_conn().await.context("connecting to MySQL")?;
@@ -263,4 +248,19 @@ pub fn query_pool(config: &Config) -> Result<mysql_async::Pool> {
     Ok(mysql_async::Pool::new(
         OptsBuilder::from_opts(opts).ssl_opts(Some(ssl)),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_delay;
+    use std::time::Duration;
+
+    #[test]
+    fn retry_backoff_doubles_and_caps() {
+        assert_eq!(retry_delay(500, 3_000, 0), Duration::from_millis(500));
+        assert_eq!(retry_delay(500, 3_000, 1), Duration::from_millis(1_000));
+        assert_eq!(retry_delay(500, 3_000, 2), Duration::from_millis(2_000));
+        assert_eq!(retry_delay(500, 3_000, 3), Duration::from_millis(3_000));
+        assert_eq!(retry_delay(500, 3_000, 20), Duration::from_millis(3_000));
+    }
 }
