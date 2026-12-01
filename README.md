@@ -70,6 +70,12 @@ The reliability suite uses a separate Compose project, disposable volume, and dy
 ./scripts/test-mysql-reliability.sh
 ```
 
+The Kafka failure suite adds a disposable Redpanda broker (Compose profile `kafka`). It verifies hash-partitioned delivery across several partitions, a transaction whose produce fails on one topic while succeeding on another (no checkpoint advance, full delivery after the fix and a restart), and a broker outage mid-stream (delivery fails within `kafka.message_timeout_ms`, no checkpoint advance, no loss after recovery):
+
+```sh
+./scripts/test-kafka-failures.sh
+```
+
 ## Development checks
 
 ```sh

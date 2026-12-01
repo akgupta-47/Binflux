@@ -1220,4 +1220,132 @@ mod tests {
             99
         );
     }
+
+    /// A sink whose transaction deliveries complete only when the test releases
+    /// them, in any order and with any result, like acknowledgements arriving
+    /// from different Kafka partitions.
+    struct GatedSink {
+        gates: Mutex<HashMap<usize, tokio::sync::oneshot::Receiver<Result<()>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Sink for GatedSink {
+        async fn write_transaction(
+            &self,
+            sequence: usize,
+            _schemas: &[SchemaRecord],
+            _events: &[CdcEvent],
+        ) -> Result<()> {
+            let gate = self.gates.lock().unwrap().remove(&sequence).expect("gate per sequence");
+            gate.await.expect("test keeps every gate sender")
+        }
+        async fn flush(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct GatedHarness {
+        sink: Arc<dyn Sink>,
+        releases: Vec<Option<tokio::sync::oneshot::Sender<Result<()>>>>,
+        delivery_tasks: JoinSet<Result<(usize, usize)>>,
+        pending: VecDeque<PendingDelivery>,
+        writer: CheckpointWriter,
+        shared: SharedCheckpoint,
+        metrics: Metrics,
+        _dir: tempfile::TempDir,
+    }
+
+    impl GatedHarness {
+        /// Commit `positions.len()` transactions, one per binlog position.
+        async fn commit_all(positions: &[u32]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut gates = HashMap::new();
+            let mut releases = Vec::new();
+            for sequence in 0..positions.len() {
+                let (release, gate) = tokio::sync::oneshot::channel();
+                gates.insert(sequence, gate);
+                releases.push(Some(release));
+            }
+            let sink: Arc<dyn Sink> = Arc::new(GatedSink { gates: Mutex::new(gates) });
+            let mut harness = Self {
+                sink,
+                releases,
+                delivery_tasks: JoinSet::new(),
+                pending: VecDeque::new(),
+                writer: CheckpointWriter::new(dir.path().join("cp.json"), None, Duration::ZERO),
+                shared: Arc::new(Mutex::new(None)),
+                metrics: Metrics::default(),
+                _dir: dir,
+            };
+            let mut next_sequence = 0;
+            let mut planned = None;
+            for &position in positions {
+                let mut tx = Transaction::new();
+                tx.begin(None, None).unwrap();
+                let header = EventHeader {
+                    timestamp: 1,
+                    event_type: 16,
+                    server_id: 1,
+                    event_length: 27,
+                    next_event_position: position,
+                    event_flags: 0,
+                };
+                commit(
+                    &harness.sink,
+                    &mut tx,
+                    &mut planned,
+                    &mut harness.delivery_tasks,
+                    &mut harness.pending,
+                    &mut next_sequence,
+                    &header,
+                    &Some("bin.000001".into()),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            harness
+        }
+
+        /// Complete one delivery and apply its result, as the pipeline loop does.
+        async fn ack(&mut self, sequence: usize, result: Result<()>) -> Result<()> {
+            self.releases[sequence].take().unwrap().send(result).ok().unwrap();
+            let joined = self.delivery_tasks.join_next().await;
+            apply_delivery_result(joined, &mut self.pending, &mut self.writer, &self.shared, &self.metrics)
+        }
+
+        fn checkpoint(&self) -> Option<u32> {
+            self.shared.lock().unwrap().as_ref().map(|cp| cp.binlog_position)
+        }
+    }
+
+    #[tokio::test]
+    async fn out_of_order_acknowledgements_advance_the_checkpoint_in_source_order() {
+        let mut h = GatedHarness::commit_all(&[100, 200, 300]).await;
+        h.ack(2, Ok(())).await.unwrap();
+        assert_eq!(h.checkpoint(), None, "a later ack must not pass earlier unacked work");
+        h.ack(1, Ok(())).await.unwrap();
+        assert_eq!(h.checkpoint(), None);
+        h.ack(0, Ok(())).await.unwrap();
+        assert_eq!(h.checkpoint(), Some(300), "all three now acknowledged in order");
+        assert!(h.pending.is_empty());
+        h.writer.flush(&h.metrics).unwrap();
+        assert_eq!(checkpoint::load(&h.writer.path).unwrap().unwrap().binlog_position, 300);
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_stops_the_checkpoint_before_it_even_when_later_ones_succeed() {
+        let mut h = GatedHarness::commit_all(&[100, 200, 300]).await;
+        h.ack(0, Ok(())).await.unwrap();
+        assert_eq!(h.checkpoint(), Some(100));
+        h.ack(2, Ok(())).await.unwrap();
+        assert_eq!(h.checkpoint(), Some(100));
+        // Transaction 1 fails on one partition: the pipeline must stop with an
+        // error and the durable checkpoint must not pass position 100.
+        let error = h.ack(1, Err(anyhow::anyhow!("partition 7 rejected the batch"))).await;
+        assert!(error.is_err());
+        assert_eq!(h.checkpoint(), Some(100));
+        h.writer.flush(&h.metrics).unwrap();
+        assert_eq!(checkpoint::load(&h.writer.path).unwrap().unwrap().binlog_position, 100);
+    }
 }
