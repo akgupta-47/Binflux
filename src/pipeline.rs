@@ -226,9 +226,80 @@ struct ResolvedTable {
     schema_version: Option<String>,
 }
 
+/// Marks a failed sink delivery, the only error that `kafka.delivery_retries`
+/// restarts from the checkpoint. Its text is the error's top-level message.
+#[derive(Debug)]
+struct DeliveryFailed;
+
+impl std::fmt::Display for DeliveryFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kafka transaction delivery failed")
+    }
+}
+
 pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> {
     let path = Path::new(&config.checkpoint.path).to_path_buf();
     let _checkpoint_lock = CheckpointLock::acquire(&path)?;
+    let metrics = Arc::new(Metrics::default());
+    let _metrics_server = if let Some(address) = config.metrics.listen_address.clone() {
+        Some(metrics.clone().serve(address).await?)
+    } else {
+        None
+    };
+    let initial_delay = Duration::from_millis(config.kafka.delivery_retry_initial_delay_ms);
+    let max_delay = Duration::from_millis(config.kafka.delivery_retry_max_delay_ms);
+    let mut delay = initial_delay;
+    let mut attempts = 0u32;
+    loop {
+        let delivered_before = metrics.transactions_delivered();
+        let error = match session(&config, sink_kind, &path, &metrics).await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        if error.downcast_ref::<DeliveryFailed>().is_none() {
+            return Err(error);
+        }
+        // A session that delivered anything made progress: start counting again.
+        if metrics.transactions_delivered() > delivered_before {
+            attempts = 0;
+            delay = initial_delay;
+        }
+        if attempts >= config.kafka.delivery_retries {
+            return Err(error);
+        }
+        attempts += 1;
+        metrics.sink_restarted();
+        warn!(
+            error = %format!("{error:#}"),
+            attempt = attempts,
+            max_attempts = config.kafka.delivery_retries,
+            delay_ms = delay.as_millis() as u64,
+            "delivery failed; restarting from the last acknowledged checkpoint"
+        );
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = shutdown_signal() => {
+                info!("shutdown requested during delivery retry backoff");
+                return Ok(());
+            }
+        }
+        delay = (delay * 2).min(max_delay);
+    }
+}
+
+/// One source-to-sink session: reads from the durable checkpoint, delivers,
+/// and returns on shutdown or the first error. Delivery failures leave the
+/// checkpoint at the last acknowledged transaction, so a new session replays
+/// everything after it in source order.
+async fn session(
+    config: &Config,
+    sink_kind: crate::cli::SinkKind,
+    path: &Path,
+    metrics: &Arc<Metrics>,
+) -> Result<()> {
+    let config = config.clone();
+    let path = path.to_path_buf();
+    let metrics = metrics.clone();
     let pool = source::query_pool(&config)?;
     let initial_checkpoint = checkpoint::load(&path)?;
     let initial_gtid_set = if config.source.gtid_restart {
@@ -238,12 +309,6 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
             )?),
             None => Some(source::gtid_executed(&pool).await?),
         }
-    } else {
-        None
-    };
-    let metrics = Arc::new(Metrics::default());
-    let _metrics_server = if let Some(address) = config.metrics.listen_address.clone() {
-        Some(metrics.clone().serve(address).await?)
     } else {
         None
     };
@@ -259,7 +324,12 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
     let mut schema_cache = SchemaCache::default();
     let mut current_file = initial_checkpoint.as_ref().map(|c| c.binlog_file.clone());
     let sink: Arc<dyn Sink> = if matches!(sink_kind, crate::cli::SinkKind::Kafka) {
-        Arc::new(KafkaSink::new(&config.kafka, &config.output.schema_topic).await?)
+        // An unreachable broker is a delivery failure too, so it is retried.
+        Arc::new(
+            KafkaSink::new(&config.kafka, &config.output.schema_topic)
+                .await
+                .context(DeliveryFailed)?,
+        )
     } else {
         Arc::new(StdoutSink::new(io::stdout()))
     };
@@ -855,7 +925,15 @@ fn apply_delivery_result(
 ) -> Result<()> {
     let task_result = result.context("Kafka delivery worker ended unexpectedly")?;
     let delivery_result = task_result.context("Kafka delivery worker panicked")?;
-    let (sequence, event_count) = delivery_result.context("Kafka transaction delivery failed")?;
+    let (sequence, event_count) = match delivery_result {
+        Ok(delivered) => delivered,
+        Err(error) => {
+            // Persist the acknowledged progress so a restart replays as little as possible.
+            checkpoint_writer.flush(metrics)?;
+            metrics.delivery_failed();
+            return Err(error.context(DeliveryFailed));
+        }
+    };
     let delivery = pending
         .iter_mut()
         .find(|delivery| delivery.sequence == sequence)
@@ -1343,7 +1421,8 @@ mod tests {
         // Transaction 1 fails on one partition: the pipeline must stop with an
         // error and the durable checkpoint must not pass position 100.
         let error = h.ack(1, Err(anyhow::anyhow!("partition 7 rejected the batch"))).await;
-        assert!(error.is_err());
+        let error = error.unwrap_err();
+        assert!(error.downcast_ref::<DeliveryFailed>().is_some(), "classified for kafka.delivery_retries");
         assert_eq!(h.checkpoint(), Some(100));
         h.writer.flush(&h.metrics).unwrap();
         assert_eq!(checkpoint::load(&h.writer.path).unwrap().unwrap().binlog_position, 100);

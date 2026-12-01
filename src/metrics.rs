@@ -21,6 +21,8 @@ pub struct Metrics {
     last_checkpoint_timestamp_seconds: AtomicU64,
     last_checkpoint_position: AtomicU64,
     schema_versions_total: AtomicU64,
+    delivery_failures_total: AtomicU64,
+    sink_restarts_total: AtomicU64,
     schema_load: Mutex<Histogram>,
     commit_to_ack: Mutex<Histogram>,
 }
@@ -105,6 +107,18 @@ pub struct PerfSummary {
 }
 
 impl Metrics {
+    pub fn transactions_delivered(&self) -> u64 {
+        self.transactions_total.load(Ordering::Relaxed)
+    }
+
+    pub fn delivery_failed(&self) {
+        self.delivery_failures_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn sink_restarted(&self) {
+        self.sink_restarts_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn transaction_delivered(&self, event_count: usize) {
         self.transactions_total.fetch_add(1, Ordering::Relaxed);
         self.events_total
@@ -170,7 +184,7 @@ impl Metrics {
 
     fn exposition(&self) -> String {
         format!(
-            "# HELP binflux_transactions_delivered_total Committed source transactions delivered.\n# TYPE binflux_transactions_delivered_total counter\nbinflux_transactions_delivered_total {}\n# HELP binflux_events_delivered_total Row events delivered.\n# TYPE binflux_events_delivered_total counter\nbinflux_events_delivered_total {}\n# HELP binflux_source_reconnects_total Source reconnect attempts.\n# TYPE binflux_source_reconnects_total counter\nbinflux_source_reconnects_total {}\n# HELP binflux_source_connected Whether the source binlog stream is connected.\n# TYPE binflux_source_connected gauge\nbinflux_source_connected {}\n# HELP binflux_source_queue_depth Number of source messages waiting in the pipeline.\n# TYPE binflux_source_queue_depth gauge\nbinflux_source_queue_depth {}\n# HELP binflux_checkpoint_timestamp_seconds Unix time of the latest committed checkpoint.\n# TYPE binflux_checkpoint_timestamp_seconds gauge\nbinflux_checkpoint_timestamp_seconds {}\n# HELP binflux_checkpoint_position Binlog position of the latest checkpoint.\n# TYPE binflux_checkpoint_position gauge\nbinflux_checkpoint_position {}\n# HELP binflux_schema_versions_seen_total Table-map schema versions observed.\n# TYPE binflux_schema_versions_seen_total counter\nbinflux_schema_versions_seen_total {}\n",
+            "# HELP binflux_transactions_delivered_total Committed source transactions delivered.\n# TYPE binflux_transactions_delivered_total counter\nbinflux_transactions_delivered_total {}\n# HELP binflux_events_delivered_total Row events delivered.\n# TYPE binflux_events_delivered_total counter\nbinflux_events_delivered_total {}\n# HELP binflux_source_reconnects_total Source reconnect attempts.\n# TYPE binflux_source_reconnects_total counter\nbinflux_source_reconnects_total {}\n# HELP binflux_source_connected Whether the source binlog stream is connected.\n# TYPE binflux_source_connected gauge\nbinflux_source_connected {}\n# HELP binflux_source_queue_depth Number of source messages waiting in the pipeline.\n# TYPE binflux_source_queue_depth gauge\nbinflux_source_queue_depth {}\n# HELP binflux_checkpoint_timestamp_seconds Unix time of the latest committed checkpoint.\n# TYPE binflux_checkpoint_timestamp_seconds gauge\nbinflux_checkpoint_timestamp_seconds {}\n# HELP binflux_checkpoint_position Binlog position of the latest checkpoint.\n# TYPE binflux_checkpoint_position gauge\nbinflux_checkpoint_position {}\n# HELP binflux_schema_versions_seen_total Table-map schema versions observed.\n# TYPE binflux_schema_versions_seen_total counter\nbinflux_schema_versions_seen_total {}\n# HELP binflux_sink_delivery_failures_total Transaction deliveries the sink failed.\n# TYPE binflux_sink_delivery_failures_total counter\nbinflux_sink_delivery_failures_total {}\n# HELP binflux_sink_restarts_total Sink sessions restarted from the checkpoint after a delivery failure.\n# TYPE binflux_sink_restarts_total counter\nbinflux_sink_restarts_total {}\n",
             self.transactions_total.load(Ordering::Relaxed),
             self.events_total.load(Ordering::Relaxed),
             self.reconnects_total.load(Ordering::Relaxed),
@@ -180,6 +194,8 @@ impl Metrics {
                 .load(Ordering::Relaxed),
             self.last_checkpoint_position.load(Ordering::Relaxed),
             self.schema_versions_total.load(Ordering::Relaxed),
+            self.delivery_failures_total.load(Ordering::Relaxed),
+            self.sink_restarts_total.load(Ordering::Relaxed),
         )
     }
 

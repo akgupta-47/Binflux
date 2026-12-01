@@ -4,6 +4,8 @@
 #   2. a transaction split across topics where one produce fails: no checkpoint,
 #      and a restart after the fix delivers every row (at-least-once)
 #   3. broker outage mid-stream: fail-stop without checkpointing, then no loss
+#   4. same outage with kafka.delivery_retries: binflux keeps restarting from the
+#      checkpoint on its own and delivers everything once the broker is back
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -26,7 +28,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-write_config() { # TOPIC_TEMPLATE PARTITION_BY
+write_config() { # TOPIC_TEMPLATE PARTITION_BY [DELIVERY_RETRIES]
   sed \
     -e "s/^  port: 3306$/  port: $port/" \
     -e "s#listen_address: 127.0.0.1:9090#listen_address: 127.0.0.1:$metrics_port#" \
@@ -36,7 +38,11 @@ write_config() { # TOPIC_TEMPLATE PARTITION_BY
     -e "s#^  topic: binflux.cdc#  topic: $1#" \
     -e "s#^  partition_by: fixed#  partition_by: $2#" \
     -e "s#^  message_timeout_ms: 30000#  message_timeout_ms: 5000#" \
+    -e "s#^  delivery_retries: 0#  delivery_retries: ${3:-0}#" \
+    -e "s#^  delivery_retry_initial_delay_ms: 1000#  delivery_retry_initial_delay_ms: 500#" \
+    -e "s#^  delivery_retry_max_delay_ms: 30000#  delivery_retry_max_delay_ms: 2000#" \
     binflux.example.yaml > "$config"
+  grep -q "^  delivery_retries: ${3:-0}$" "$config" || { echo "config template lacks kafka.delivery_retries" >&2; exit 1; }
 }
 
 "${compose[@]}" up -d --build --wait
@@ -145,5 +151,29 @@ stop_binflux
 (( $(checkpoint_position) > before )) || { echo "checkpoint did not advance after broker recovery" >&2; exit 1; }
 echo "ok 3: broker outage stopped without checkpointing; restart delivered all rows"
 
+# 4. Same outage with delivery retries: binflux must keep running and catch up by itself.
+write_config kf.all primary_key 50
+start_binflux "$tmpdir/4.log"
+before=$(checkpoint_position)
+"${compose[@]}" stop redpanda >/dev/null
+mysql_exec 'START TRANSACTION; INSERT INTO kf_a VALUES (3000, "retry-1"), (3001, "retry-2"); COMMIT;'
+for _ in $(seq 1 30); do grep -q 'restarting from the last acknowledged checkpoint' "$tmpdir/4.log" && break; sleep 1; done
+grep -q 'restarting from the last acknowledged checkpoint' "$tmpdir/4.log" || { echo "no delivery retry was logged" >&2; exit 1; }
+# Keep the broker down across several restarts (each reconnect attempt fails too).
+sleep 15
+kill -0 "$binflux_pid" || { echo "binflux exited despite delivery_retries" >&2; cat "$tmpdir/4.log" >&2; exit 1; }
+early=$(curl -fsS "127.0.0.1:$metrics_port/metrics" | awk '/^binflux_sink_restarts_total/ {print $2}')
+(( early >= 2 )) || { echo "expected repeated restarts while the broker is down, got $early" >&2; exit 1; }
+[[ "$(checkpoint_position)" == "$before" ]] || { echo "checkpoint advanced while the broker was down" >&2; exit 1; }
+"${compose[@]}" start redpanda >/dev/null
+"${compose[@]}" up -d --wait redpanda >/dev/null
+wait_for_rows kf.all 205
+for _ in $(seq 1 30); do (( $(checkpoint_position) > before )) && break; sleep 1; done
+(( $(checkpoint_position) > before )) || { echo "checkpoint did not advance after the retried delivery" >&2; exit 1; }
+restarts=$(curl -fsS "127.0.0.1:$metrics_port/metrics" | awk '/^binflux_sink_restarts_total/ {print $2}')
+(( restarts >= 2 )) || { echo "binflux_sink_restarts_total not incremented" >&2; exit 1; }
+stop_binflux
+echo "ok 4: with delivery_retries binflux restarted $restarts time(s) on its own and delivered every row"
+
 success=1
-echo "Kafka failure coverage passed (multi-partition delivery, partial cross-topic failure, broker outage)"
+echo "Kafka failure coverage passed (multi-partition delivery, partial cross-topic failure, broker outage, delivery retries)"

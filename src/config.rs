@@ -121,6 +121,11 @@ pub struct KafkaConfig {
     pub batch_max_bytes: usize,
     /// How long a partition batch waits for more records before it is sent.
     pub linger_ms: u64,
+    /// After a failed transaction delivery, restart the Kafka session from the
+    /// last acknowledged checkpoint up to this many times in a row (0 = stop).
+    pub delivery_retries: u32,
+    pub delivery_retry_initial_delay_ms: u64,
+    pub delivery_retry_max_delay_ms: u64,
     pub tls: bool,
     pub sasl_mechanism: Option<String>,
     pub sasl_username_env: Option<String>,
@@ -139,6 +144,9 @@ impl Default for KafkaConfig {
             compression: "none".into(),
             batch_max_bytes: 16 * 1024,
             linger_ms: 5,
+            delivery_retries: 0,
+            delivery_retry_initial_delay_ms: 1_000,
+            delivery_retry_max_delay_ms: 30_000,
             tls: false,
             sasl_mechanism: None,
             sasl_username_env: None,
@@ -288,6 +296,11 @@ impl Config {
         }
         if self.kafka.linger_ms > 1_000 {
             bail!("kafka.linger_ms must be at most 1000");
+        }
+        if self.kafka.delivery_retry_initial_delay_ms == 0
+            || self.kafka.delivery_retry_max_delay_ms < self.kafka.delivery_retry_initial_delay_ms
+        {
+            bail!("kafka.delivery_retry_initial_delay_ms must be nonzero and not exceed delivery_retry_max_delay_ms");
         }
         let schema_topic = &self.output.schema_topic;
         if self.output.compact()

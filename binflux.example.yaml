@@ -41,6 +41,11 @@ kafka:
   compression: none        # gzip | lz4 | snappy | zstd
   batch_max_bytes: 16384
   linger_ms: 5
+  # After a failed delivery, restart from the last acknowledged checkpoint
+  # this many times in a row before stopping (0 = stop on the first failure).
+  delivery_retries: 0
+  delivery_retry_initial_delay_ms: 1000
+  delivery_retry_max_delay_ms: 30000
   tls: false
   # For managed brokers, set tls: true and configure SASL as needed.
   # sasl_mechanism: PLAIN
