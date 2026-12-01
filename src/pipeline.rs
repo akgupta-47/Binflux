@@ -126,6 +126,68 @@ impl CheckpointWriter {
     }
 }
 
+/// Column metadata keyed by (database, table). TABLE_MAP events arrive before
+/// every row event, so without this cache each row statement costs an
+/// information_schema round trip. Entries are invalidated on DDL and when the
+/// source reconnects. An entry is reused only while the TABLE_MAP's column
+/// types, metadata and nullability match the ones it was loaded for, so a
+/// schema change that DDL detection missed still forces a reload.
+#[derive(Default)]
+struct SchemaCache {
+    tables: HashMap<(String, String), CachedSchema>,
+}
+
+struct CachedSchema {
+    column_types: Vec<u8>,
+    column_metas: Vec<u16>,
+    null_bits: Vec<bool>,
+    columns: Vec<ColumnSchema>,
+    version: String,
+}
+
+impl CachedSchema {
+    fn matches(&self, map: &TableMapEvent) -> bool {
+        self.column_types == map.column_types
+            && self.column_metas == map.column_metas
+            && self.null_bits == map.null_bits
+    }
+}
+
+impl SchemaCache {
+    fn clear(&mut self) {
+        self.tables.clear();
+    }
+
+    async fn resolve(
+        &mut self,
+        pool: &Pool,
+        map: &TableMapEvent,
+        metrics: &Metrics,
+    ) -> Result<(Vec<ColumnSchema>, String)> {
+        let key = (map.database_name.clone(), map.table_name.clone());
+        if let Some(cached) = self.tables.get(&key)
+            && cached.matches(map)
+        {
+            return Ok((cached.columns.clone(), cached.version.clone()));
+        }
+        metrics.schema_version_seen();
+        let started = Instant::now();
+        let (columns, version) = load_schema(pool, map).await?;
+        metrics.schema_load(started.elapsed());
+        self.tables.insert(
+            key,
+            CachedSchema {
+                column_types: map.column_types.clone(),
+                column_metas: map.column_metas.clone(),
+                null_bits: map.null_bits.clone(),
+                columns: columns.clone(),
+                version: version.clone(),
+            },
+        );
+        Ok((columns, version))
+    }
+}
+
 #[derive(Clone)]
 struct ResolvedTable {
     database: String,
@@ -164,6 +226,7 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
     let (tx, mut rx) = mpsc::channel(config.pipeline.channel_capacity);
     let mut transaction = Transaction::new();
     let mut table_maps: HashMap<u64, ResolvedTable> = HashMap::new();
+    let mut schema_cache = SchemaCache::default();
     let mut current_file = initial_checkpoint.as_ref().map(|c| c.binlog_file.clone());
     let sink: Arc<dyn Sink> = if matches!(sink_kind, crate::cli::SinkKind::Kafka) {
         Arc::new(KafkaSink::new(&config.kafka).await?)
@@ -224,6 +287,7 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
                         };
                         transaction.clear();
                         table_maps.clear();
+                        schema_cache.clear();
                         let has_checkpoint = shared.lock().unwrap_or_else(|p| p.into_inner()).is_some();
                         if !has_checkpoint && !file.is_empty() {
                             let baseline = Checkpoint { binlog_file: file, binlog_position: position.max(4), gtid: None, gtid_set: initial_gtid_set.clone() };
@@ -238,6 +302,7 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
                         warn!(%reason, "source disconnected; dropping the uncommitted transaction buffer");
                         transaction.clear();
                         table_maps.clear();
+                        schema_cache.clear();
                     }
                     SourceMessage::Fatal(reason) => bail!("source adapter stopped safely: {reason}"),
                     SourceMessage::Event { header, data, _budget } => {
@@ -247,7 +312,7 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
                         }
                         metrics.queue_depth(rx.len());
                         process_event(&config, &pool, &mut checkpoint_writer, &shared, &sink, &mut transaction,
-                            &mut table_maps, &mut current_file, &initial_gtid_set, &mut planned_checkpoint,
+                            &mut table_maps, &mut schema_cache, &mut current_file, &initial_gtid_set, &mut planned_checkpoint,
                             &mut delivery_tasks, &mut pending_deliveries, &mut next_delivery_sequence,
                             &metrics, header, *data).await?;
                         metrics.queue_depth(rx.len());
@@ -282,6 +347,7 @@ async fn process_event(
     sink: &Arc<dyn Sink>,
     transaction: &mut Transaction,
     table_maps: &mut HashMap<u64, ResolvedTable>,
+    schema_cache: &mut SchemaCache,
     current_file: &mut Option<String>,
     initial_gtid_set: &Option<String>,
     planned_checkpoint: &mut Option<Checkpoint>,
@@ -419,6 +485,7 @@ async fn process_event(
                 .await?;
                 // Force a fresh TABLE_MAP lookup after schema-changing DDL.
                 table_maps.clear();
+                schema_cache.clear();
             } else if sql == "rollback" {
                 transaction.clear();
             }
@@ -431,10 +498,7 @@ async fn process_event(
                     .iter()
                     .any(|db| db == &map.database_name);
             let (columns, schema_version) = if included {
-                metrics.schema_version_seen();
-                let started = Instant::now();
-                let (columns, version) = load_schema(pool, &map).await?;
-                metrics.schema_load(started.elapsed());
+                let (columns, version) = schema_cache.resolve(pool, &map, metrics).await?;
                 (Some(columns), Some(version))
             } else {
                 (None, None)
@@ -907,6 +971,33 @@ fn has_top_level_comma(sql: &str) -> bool {
 mod tests {
     use super::*;
     use mysql_binlog_connector_rust::event::event_header::EventHeader;
+
+    #[test]
+    fn schema_cache_entry_is_reused_only_for_an_identical_table_map() {
+        let map = TableMapEvent {
+            table_id: 7,
+            database_name: "app".into(),
+            table_name: "orders".into(),
+            column_types: vec![3, 15],
+            column_metas: vec![0, 255],
+            null_bits: vec![false, true],
+            table_metadata: None,
+        };
+        let cached = CachedSchema {
+            column_types: map.column_types.clone(),
+            column_metas: map.column_metas.clone(),
+            null_bits: map.null_bits.clone(),
+            columns: Vec::new(),
+            version: "sha256:x".into(),
+        };
+        // A new table id for the same table (every statement gets one) still hits.
+        assert!(cached.matches(&TableMapEvent { table_id: 8, ..map.clone() }));
+        // Same width but a changed type, length or nullability forces a reload.
+        assert!(!cached.matches(&TableMapEvent { column_types: vec![8, 15], ..map.clone() }));
+        assert!(!cached.matches(&TableMapEvent { column_metas: vec![0, 1020], ..map.clone() }));
+        assert!(!cached.matches(&TableMapEvent { null_bits: vec![true, true], ..map.clone() }));
+        assert!(!cached.matches(&TableMapEvent { column_types: vec![3], ..map }));
+    }
 
     struct TestSink {
         bytes: Mutex<Vec<u8>>,
