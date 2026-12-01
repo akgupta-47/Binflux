@@ -67,6 +67,26 @@ parity with Maxwell's `output_binlog_position=true`), `kafka.compression: lz4`, 
 524288`, and `kafka.partition_by: database` to match Maxwell's default. Use `primary_key` on both engines
 when per-row ordering across partitions is what you want to measure.
 
+## Debezium comparison
+
+Debezium keys each message by primary key, so it is compared against binflux with `partition_by:
+primary_key` (`config/binflux-compact-lz4.yaml`), interleaved. Debezium uses the bench's connector config
+(`acks=all`, no compression, JSON converter with the schema embedded in every message).
+
+Binflux delivers about 24% more events/s, roughly halves p50 latency, and sends about a fifth of the
+bytes. Part of the payload gap comes from configuration: Debezium's default converter embeds a schema in
+every message, and its compression is off. A Debezium config with lz4 and `schemas.enable=false` would be
+the closest match to binflux's compact lz4 setup; it has not been run yet.
+
+| | events/s | p50 | p95 | payload |
+|---|---:|---:|---:|---:|
+| binflux (802/804) | 2,347 / 2,402 | 716 / 691 ms | 1,414 / 1,267 ms | 62 MB |
+| Debezium (805/806) | 1,912 / 1,921 | 1,301 / 1,256 ms | 1,848 / 2,584 ms | 333 MB |
+
+Run 801 is invalid: an unrelated build container used 5–7 cores during it. Run 803 is invalid: Kafka
+Connect was not reachable in time, so no measurement was taken. During 802, binflux's own reliability
+suite was running; the effect was small (its MySQL used 28% CPU) and 802 matches 804.
+
 ## All runs
 
 | Change | Run | events/s | p50 ms | p95 ms | payload bytes | writer rows/s | Notes |
@@ -113,6 +133,10 @@ when per-row ordering across partitions is what you want to measure.
 | user run: Maxwell default | 602 | 3,300 | 493 | 958 | 41,843,718 | 3,224 |  |
 | 2.6 release profile `05a22dc` (reverted) | 701 | 3,529 | 475 | 1,143 | 61,863,895 | 3,509 | schema loads 1, commit→ack p50 12.3 ms / p95 37 ms |
 | 2.6 release profile `05a22dc` (reverted) | 702 | 3,463 | 497 | 940 | 61,863,895 | 3,434 | schema loads 1, commit→ack p50 12.3 ms / p95 41 ms |
+| vs Debezium: binflux pk partitioning, compact, lz4 `00c5893` | 802 | 2,347 | 716 | 1,414 | 61,863,895 | 2,332 | schema loads 1, commit→ack p50 11.3 ms / p95 33 ms |
+| vs Debezium: binflux pk partitioning, compact, lz4 `00c5893` | 804 | 2,402 | 691 | 1,267 | 61,863,895 | 2,390 | schema loads 1, commit→ack p50 14.3 ms / p95 197 ms |
+| Debezium 3.7.1 bench config (acks=all, no compression, JSON with schemas) | 805 | 1,912 | 1,301 | 1,848 | 333,052,790 | 1,902 |  |
+| Debezium 3.7.1 bench config (acks=all, no compression, JSON with schemas) | 806 | 1,920 | 1,256 | 2,584 | 333,052,790 | 1,904 |  |
 
 Notes:
 
