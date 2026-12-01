@@ -1,6 +1,6 @@
 use crate::{
     config::KafkaConfig,
-    event::{CdcEvent, Operation},
+    event::{CdcEvent, Operation, SchemaRecord},
 };
 use anyhow::{Context, Result, bail};
 use chrono::{TimeZone, Utc};
@@ -36,6 +36,7 @@ pub struct KafkaSink {
     topic_partitions: Mutex<HashMap<String, Vec<i32>>>,
     dispatch_sequence: watch::Sender<usize>,
     topic_template: String,
+    schema_topic: String,
     partition_id: i32,
     partition_by: String,
     timeout: Duration,
@@ -100,7 +101,7 @@ impl KafkaBatchAggregator {
 }
 
 impl KafkaSink {
-    pub async fn new(config: &KafkaConfig) -> Result<Self> {
+    pub async fn new(config: &KafkaConfig, schema_topic: &str) -> Result<Self> {
         let brokers = config
             .bootstrap_servers
             .split(',')
@@ -160,6 +161,7 @@ impl KafkaSink {
             topic_partitions: Mutex::new(HashMap::new()),
             dispatch_sequence,
             topic_template: config.topic.clone(),
+            schema_topic: schema_topic.to_owned(),
             partition_id: config.partition,
             partition_by: config.partition_by.clone(),
             timeout: Duration::from_millis(config.message_timeout_ms),
@@ -357,8 +359,35 @@ impl KafkaSink {
 
 #[async_trait::async_trait]
 impl Sink for KafkaSink {
-    async fn write_transaction(&self, sequence: usize, events: &[CdcEvent]) -> Result<()> {
+    async fn write_transaction(
+        &self,
+        sequence: usize,
+        schemas: &[SchemaRecord],
+        events: &[CdcEvent],
+    ) -> Result<()> {
         let mut batches: Vec<(String, Vec<(Record, Vec<u8>)>)> = Vec::new();
+        if !schemas.is_empty() {
+            // Keyed by version so a compacted schema topic keeps one record each.
+            let mut records = Vec::with_capacity(schemas.len());
+            for schema in schemas {
+                let key = schema.schema_version.as_bytes().to_vec();
+                records.push((
+                    Record {
+                        key: Some(key.clone()),
+                        value: Some(
+                            serde_json::to_vec(schema).context("serializing Kafka schema record")?,
+                        ),
+                        headers: BTreeMap::from([(
+                            "binflux-record-type".to_owned(),
+                            b"schema".to_vec(),
+                        )]),
+                        timestamp: Utc::now(),
+                    },
+                    key,
+                ));
+            }
+            batches.push((self.schema_topic.clone(), records));
+        }
         for event in events {
             let payload = serde_json::to_vec(event).context("serializing Kafka CDC record")?;
             let primary_key = primary_key(event)?;

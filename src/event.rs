@@ -1,8 +1,9 @@
 use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mysql_binlog_connector_rust::column::column_value::ColumnValue;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ColumnSchema {
@@ -31,11 +32,59 @@ pub struct CdcEvent {
     /// Stable SHA-256 fingerprint of the table schema used to decode this row.
     pub schema_version: String,
     /// Column metadata for this version, allowing consumers to retain schema history.
-    pub schema: Vec<ColumnSchema>,
-    pub position: EventPosition,
+    /// Always available to sinks (Kafka keys use it); omitted from the serialized
+    /// row in `compact` output, which publishes it once per version instead.
+    #[serde(default, skip_serializing_if = "EventSchema::is_hidden")]
+    pub schema: EventSchema,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<EventPosition>,
     pub row_ordinal: usize,
     pub before: Option<Map<String, Value>>,
     pub after: Option<Map<String, Value>>,
+}
+
+/// Shared column metadata for one schema version plus whether rows embed it.
+#[derive(Clone, Debug, Default)]
+pub struct EventSchema {
+    pub columns: Arc<Vec<ColumnSchema>>,
+    pub embedded: bool,
+}
+
+impl EventSchema {
+    fn is_hidden(&self) -> bool {
+        !self.embedded
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, ColumnSchema> {
+        self.columns.iter()
+    }
+}
+
+impl Serialize for EventSchema {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.columns.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EventSchema {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self {
+            columns: Arc::new(Vec::deserialize(deserializer)?),
+            embedded: true,
+        })
+    }
+}
+
+/// One schema version, published once (per process run) in `compact` output so
+/// row events can refer to it by `schema_version` alone.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SchemaRecord {
+    /// Always `"schema"`, so a mixed JSON Lines stream can tell records apart.
+    pub record_type: String,
+    pub schema_version: String,
+    pub database: String,
+    pub table: String,
+    pub schema: Vec<ColumnSchema>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -68,6 +117,15 @@ pub fn row(
         }
     }
     Ok(object)
+}
+
+/// Keep only the columns of an UPDATE `before` image whose value differs from
+/// (or is absent in) the `after` image.
+pub fn changed_columns(before: Map<String, Value>, after: &Map<String, Value>) -> Map<String, Value> {
+    before
+        .into_iter()
+        .filter(|(name, value)| after.get(name) != Some(value))
+        .collect()
 }
 
 fn value_json(value: &ColumnValue, unsigned: bool, binary: bool) -> Result<Value> {
@@ -109,6 +167,54 @@ fn value_json(value: &ColumnValue, unsigned: bool, binary: bool) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_columns_keeps_only_differing_or_missing_values() {
+        let before = json!({"id": 1, "note": "old", "qty": 3, "gone": null});
+        let after = json!({"id": 1, "note": "new", "qty": 3});
+        let changed = changed_columns(
+            before.as_object().unwrap().clone(),
+            after.as_object().unwrap(),
+        );
+        assert_eq!(Value::Object(changed), json!({"note": "old", "gone": null}));
+    }
+
+    #[test]
+    fn hidden_schema_and_absent_position_are_not_serialized() {
+        let mut event = CdcEvent {
+            event_id: "1:f:4:0".into(),
+            source: SourceIdentity { database: "d".into(), table: "t".into(), server_id: 1 },
+            operation: Operation::Insert,
+            timestamp_unix_seconds: 0,
+            transaction_id: None,
+            schema_version: "sha256:x".into(),
+            schema: EventSchema {
+                columns: Arc::new(vec![ColumnSchema {
+                    name: "id".into(),
+                    sql_type: "int".into(),
+                    unsigned: false,
+                    binary: false,
+                    primary_key: true,
+                }]),
+                embedded: true,
+            },
+            position: Some(EventPosition { binlog_file: "f".into(), binlog_position: 4 }),
+            row_ordinal: 0,
+            before: None,
+            after: Some(Map::new()),
+        };
+        let full = serde_json::to_value(&event).unwrap();
+        assert_eq!(full["schema"][0]["name"], "id");
+        assert_eq!(full["position"]["binlog_position"], 4);
+        let round_trip: CdcEvent = serde_json::from_value(full).unwrap();
+        assert!(round_trip.schema.embedded && round_trip.position.is_some());
+
+        event.schema.embedded = false;
+        event.position = None;
+        let compact = serde_json::to_value(&event).unwrap();
+        assert!(compact.get("schema").is_none() && compact.get("position").is_none());
+        assert_eq!(compact["schema_version"], "sha256:x");
+    }
 
     #[test]
     fn unsigned_bigint_keeps_full_u64_range() {

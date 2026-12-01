@@ -25,6 +25,12 @@ pipeline:
   max_transaction_bytes: 67108864
 metrics:
   listen_address: 127.0.0.1:9090
+output:
+  # full (default): schema and position embedded in every row.
+  # compact: schema published once per version; UPDATE before holds changed columns only.
+  format: full
+  # include_position: true
+  # schema_topic: binflux.schemas
 kafka:
   bootstrap_servers: 127.0.0.1:19092
   topic: binflux.cdc

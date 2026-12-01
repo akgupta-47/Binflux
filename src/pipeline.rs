@@ -2,7 +2,10 @@ use crate::{
     checkpoint::{self, Checkpoint},
     checkpoint_lock::CheckpointLock,
     config::Config,
-    event::{self, CdcEvent, ColumnSchema, EventPosition, Operation, SourceIdentity},
+    event::{
+        self, CdcEvent, ColumnSchema, EventPosition, EventSchema, Operation, SchemaRecord,
+        SourceIdentity,
+    },
     metrics::Metrics,
     sink::{Sink, kafka::KafkaSink, stdout::StdoutSink},
     source::{self, SharedCheckpoint, SourceMessage},
@@ -15,7 +18,7 @@ use mysql_binlog_connector_rust::event::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -29,6 +32,8 @@ struct Transaction {
     gtid: Option<String>,
     gtid_set: Option<String>,
     events: Vec<CdcEvent>,
+    /// Schema records (compact output) first referenced by this transaction.
+    schemas: Vec<SchemaRecord>,
     bytes: usize,
 }
 
@@ -46,6 +51,7 @@ impl Transaction {
             gtid: None,
             gtid_set: None,
             events: Vec::new(),
+            schemas: Vec::new(),
             bytes: 0,
         }
     }
@@ -135,13 +141,15 @@ impl CheckpointWriter {
 #[derive(Default)]
 struct SchemaCache {
     tables: HashMap<(String, String), CachedSchema>,
+    /// Schema versions already handed to the sink in compact output (this run).
+    published: HashSet<String>,
 }
 
 struct CachedSchema {
     column_types: Vec<u8>,
     column_metas: Vec<u16>,
     null_bits: Vec<bool>,
-    columns: Vec<ColumnSchema>,
+    columns: Arc<Vec<ColumnSchema>>,
     version: String,
 }
 
@@ -156,6 +164,27 @@ impl CachedSchema {
 impl SchemaCache {
     fn clear(&mut self) {
         self.tables.clear();
+        self.published.clear();
+    }
+
+    /// In compact output, attach the table's schema record to the transaction
+    /// that first uses this version, so it is delivered (and acknowledged)
+    /// before the checkpoint can pass any row that refers to it.
+    fn note_use(&mut self, config: &Config, tx: &mut Transaction, table: &ResolvedTable, columns: &Arc<Vec<ColumnSchema>>) -> Result<()> {
+        if !config.output.compact() {
+            return Ok(());
+        }
+        let version = table.schema_version.as_ref().context("included table has no schema version")?;
+        if self.published.insert(version.clone()) {
+            tx.schemas.push(SchemaRecord {
+                record_type: "schema".into(),
+                schema_version: version.clone(),
+                database: table.database.clone(),
+                table: table.table.clone(),
+                schema: columns.as_ref().clone(),
+            });
+        }
+        Ok(())
     }
 
     async fn resolve(
@@ -163,7 +192,7 @@ impl SchemaCache {
         pool: &Pool,
         map: &TableMapEvent,
         metrics: &Metrics,
-    ) -> Result<(Vec<ColumnSchema>, String)> {
+    ) -> Result<(Arc<Vec<ColumnSchema>>, String)> {
         let key = (map.database_name.clone(), map.table_name.clone());
         if let Some(cached) = self.tables.get(&key)
             && cached.matches(map)
@@ -173,6 +202,7 @@ impl SchemaCache {
         metrics.schema_version_seen();
         let started = Instant::now();
         let (columns, version) = load_schema(pool, map).await?;
+        let columns = Arc::new(columns);
         metrics.schema_load(started.elapsed());
         self.tables.insert(
             key,
@@ -192,7 +222,7 @@ impl SchemaCache {
 struct ResolvedTable {
     database: String,
     table: String,
-    columns: Option<Vec<ColumnSchema>>,
+    columns: Option<Arc<Vec<ColumnSchema>>>,
     schema_version: Option<String>,
 }
 
@@ -229,7 +259,7 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
     let mut schema_cache = SchemaCache::default();
     let mut current_file = initial_checkpoint.as_ref().map(|c| c.binlog_file.clone());
     let sink: Arc<dyn Sink> = if matches!(sink_kind, crate::cli::SinkKind::Kafka) {
-        Arc::new(KafkaSink::new(&config.kafka).await?)
+        Arc::new(KafkaSink::new(&config.kafka, &config.output.schema_topic).await?)
     } else {
         Arc::new(StdoutSink::new(io::stdout()))
     };
@@ -488,6 +518,8 @@ async fn process_event(
                 schema_cache.clear();
             } else if sql == "rollback" {
                 transaction.clear();
+                // Any schema record attached to the discarded transaction was never sent.
+                schema_cache.clear();
             }
         }
         EventData::TableMap(map) => {
@@ -533,6 +565,7 @@ async fn process_event(
                 for (row_ordinal, row) in rows.rows.into_iter().enumerate() {
                     let after = event::row(&row.column_values, &rows.included_columns, schema)?;
                     let position = event_pos()?;
+                    schema_cache.note_use(config, transaction, table, schema)?;
                     append_event(
                         config,
                         transaction,
@@ -556,8 +589,11 @@ async fn process_event(
                                 .schema_version
                                 .clone()
                                 .context("included table has no schema version")?,
-                            schema: schema.clone(),
-                            position,
+                            schema: EventSchema {
+                                columns: schema.clone(),
+                                embedded: !config.output.compact(),
+                            },
+                            position: config.output.include_position().then_some(position),
                             row_ordinal,
                             before: None,
                             after: Some(after),
@@ -577,7 +613,13 @@ async fn process_event(
                         event::row(&before.column_values, &rows.included_columns_before, schema)?;
                     let after =
                         event::row(&after.column_values, &rows.included_columns_after, schema)?;
+                    let before = if config.output.compact() {
+                        event::changed_columns(before, &after)
+                    } else {
+                        before
+                    };
                     let position = event_pos()?;
+                    schema_cache.note_use(config, transaction, table, schema)?;
                     append_event(
                         config,
                         transaction,
@@ -601,8 +643,11 @@ async fn process_event(
                                 .schema_version
                                 .clone()
                                 .context("included table has no schema version")?,
-                            schema: schema.clone(),
-                            position,
+                            schema: EventSchema {
+                                columns: schema.clone(),
+                                embedded: !config.output.compact(),
+                            },
+                            position: config.output.include_position().then_some(position),
                             row_ordinal,
                             before: Some(before),
                             after: Some(after),
@@ -620,6 +665,7 @@ async fn process_event(
                 for (row_ordinal, row) in rows.rows.into_iter().enumerate() {
                     let before = event::row(&row.column_values, &rows.included_columns, schema)?;
                     let position = event_pos()?;
+                    schema_cache.note_use(config, transaction, table, schema)?;
                     append_event(
                         config,
                         transaction,
@@ -643,8 +689,11 @@ async fn process_event(
                                 .schema_version
                                 .clone()
                                 .context("included table has no schema version")?,
-                            schema: schema.clone(),
-                            position,
+                            schema: EventSchema {
+                                columns: schema.clone(),
+                                embedded: !config.output.compact(),
+                            },
+                            position: config.output.include_position().then_some(position),
                             row_ordinal,
                             before: Some(before),
                             after: None,
@@ -776,11 +825,12 @@ async fn commit(
     };
     let event_count = tx.events.len();
     let events = std::mem::take(&mut tx.events);
+    let schemas = std::mem::take(&mut tx.schemas);
     let sequence = *next_delivery_sequence;
     *next_delivery_sequence = next_delivery_sequence.wrapping_add(1);
     let sink = sink.clone();
     delivery_tasks.spawn(async move {
-        sink.write_transaction(sequence, &events).await?;
+        sink.write_transaction(sequence, &schemas, &events).await?;
         sink.flush().await?;
         Ok((sequence, event_count))
     });
@@ -973,6 +1023,41 @@ mod tests {
     use mysql_binlog_connector_rust::event::event_header::EventHeader;
 
     #[test]
+    fn compact_output_attaches_each_schema_version_once_until_cleared() {
+        let mut config = Config::default();
+        config.output.format = crate::config::OutputFormat::Compact;
+        let columns = Arc::new(Vec::new());
+        let table = ResolvedTable {
+            database: "d".into(),
+            table: "t".into(),
+            columns: Some(columns.clone()),
+            schema_version: Some("sha256:v1".into()),
+        };
+        let mut cache = SchemaCache::default();
+        let mut tx = Transaction::new();
+        cache.note_use(&config, &mut tx, &table, &columns).unwrap();
+        cache.note_use(&config, &mut tx, &table, &columns).unwrap();
+        assert_eq!(tx.schemas.len(), 1);
+        assert_eq!(tx.schemas[0].record_type, "schema");
+
+        let mut next = Transaction::new();
+        cache.note_use(&config, &mut next, &table, &columns).unwrap();
+        assert!(next.schemas.is_empty(), "already delivered with the earlier transaction");
+
+        // After DDL, reconnect or rollback the cache is cleared and the record is re-sent.
+        cache.clear();
+        cache.note_use(&config, &mut next, &table, &columns).unwrap();
+        assert_eq!(next.schemas.len(), 1);
+
+        // Full output never emits separate schema records.
+        let mut full_tx = Transaction::new();
+        SchemaCache::default()
+            .note_use(&Config::default(), &mut full_tx, &table, &columns)
+            .unwrap();
+        assert!(full_tx.schemas.is_empty());
+    }
+
+    #[test]
     fn schema_cache_entry_is_reused_only_for_an_identical_table_map() {
         let map = TableMapEvent {
             table_id: 7,
@@ -987,7 +1072,7 @@ mod tests {
             column_types: map.column_types.clone(),
             column_metas: map.column_metas.clone(),
             null_bits: map.null_bits.clone(),
-            columns: Vec::new(),
+            columns: Arc::new(Vec::new()),
             version: "sha256:x".into(),
         };
         // A new table id for the same table (every statement gets one) still hits.
@@ -1004,7 +1089,12 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl Sink for TestSink {
-        async fn write_transaction(&self, _sequence: usize, events: &[CdcEvent]) -> Result<()> {
+        async fn write_transaction(
+            &self,
+            _sequence: usize,
+            _schemas: &[SchemaRecord],
+            events: &[CdcEvent],
+        ) -> Result<()> {
             let mut bytes = self.bytes.lock().unwrap();
             for event in events {
                 bytes.extend(serde_json::to_vec(event)?);
@@ -1034,11 +1124,11 @@ mod tests {
             timestamp_unix_seconds: 1,
             transaction_id: None,
             schema_version: "sha256:test".into(),
-            schema: Vec::new(),
-            position: EventPosition {
+            schema: EventSchema::default(),
+            position: Some(EventPosition {
                 binlog_file: "b".into(),
                 binlog_position: 10,
-            },
+            }),
             row_ordinal: 0,
             before: None,
             after: Some(Default::default()),

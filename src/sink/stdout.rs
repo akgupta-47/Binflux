@@ -1,5 +1,5 @@
 use super::Sink;
-use crate::event::CdcEvent;
+use crate::event::{CdcEvent, SchemaRecord};
 use anyhow::{Context, Result};
 use std::{
     io::{BufWriter, Write},
@@ -20,8 +20,17 @@ impl<W: Write + Send> StdoutSink<W> {
 
 #[async_trait::async_trait]
 impl<W: Write + Send> Sink for StdoutSink<W> {
-    async fn write_transaction(&self, _sequence: usize, events: &[CdcEvent]) -> Result<()> {
+    async fn write_transaction(
+        &self,
+        _sequence: usize,
+        schemas: &[SchemaRecord],
+        events: &[CdcEvent],
+    ) -> Result<()> {
         let mut writer = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        for schema in schemas {
+            serde_json::to_writer(&mut *writer, schema)?;
+            writer.write_all(b"\n")?;
+        }
         for event in events {
             serde_json::to_writer(&mut *writer, event)?;
             writer.write_all(b"\n")?;

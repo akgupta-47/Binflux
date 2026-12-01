@@ -12,6 +12,50 @@ pub struct Config {
     pub pipeline: PipelineConfig,
     pub metrics: MetricsConfig,
     pub kafka: KafkaConfig,
+    pub output: OutputConfig,
+}
+
+/// Row event envelope. `full` (the default) is the documented envelope with
+/// the column schema embedded in every row. `compact` omits the per-row schema
+/// (each schema version is published once as a schema record instead), limits
+/// UPDATE `before` images to the columns whose value changed, and leaves out
+/// `position` unless `include_position` is set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFormat {
+    #[default]
+    Full,
+    Compact,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputConfig {
+    pub format: OutputFormat,
+    /// Emit `position` in every row. Defaults to true for `full`, false for `compact`.
+    pub include_position: Option<bool>,
+    /// Kafka topic that receives schema records in `compact` format.
+    pub schema_topic: String,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            format: OutputFormat::Full,
+            include_position: None,
+            schema_topic: "binflux.schemas".into(),
+        }
+    }
+}
+
+impl OutputConfig {
+    pub fn compact(&self) -> bool {
+        self.format == OutputFormat::Compact
+    }
+
+    pub fn include_position(&self) -> bool {
+        self.include_position.unwrap_or(!self.compact())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -223,6 +267,16 @@ impl Config {
             .replace("%{table}", "");
         if topic_pattern.contains("%{") || topic_pattern.contains('}') {
             bail!("kafka.topic supports only the %{{database}} and %{{table}} substitutions");
+        }
+        let schema_topic = &self.output.schema_topic;
+        if self.output.compact()
+            && (schema_topic.is_empty()
+                || schema_topic.len() > 249
+                || !schema_topic
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)))
+        {
+            bail!("output.schema_topic must be a valid Kafka topic name when output.format is compact");
         }
         if self.kafka.sasl_username_env.is_some() != self.kafka.sasl_password_env.is_some()
             || self.kafka.sasl_username_env.is_some() != self.kafka.sasl_mechanism.is_some()
