@@ -252,7 +252,12 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
     let mut attempts = 0u32;
     loop {
         let delivered_before = metrics.transactions_delivered();
-        let error = match session(&config, sink_kind, &path, &metrics).await {
+        let result = session(&config, sink_kind, &path, &metrics).await;
+        // Between sessions nothing is connected; /ready reports that.
+        metrics.connected(false);
+        metrics.sink_ready(false);
+        metrics.in_flight(0);
+        let error = match result {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
@@ -333,6 +338,7 @@ async fn session(
     } else {
         Arc::new(StdoutSink::new(io::stdout()))
     };
+    metrics.sink_ready(true);
     let _reader = source::spawn(
         config.clone(),
         shared.clone(),
@@ -421,6 +427,7 @@ async fn session(
                 }
             }
         }
+        metrics.in_flight(pending_deliveries.len());
     }
     drain_deliveries(
         &mut delivery_tasks,
@@ -931,6 +938,7 @@ fn apply_delivery_result(
             // Persist the acknowledged progress so a restart replays as little as possible.
             checkpoint_writer.flush(metrics)?;
             metrics.delivery_failed();
+            metrics.sink_ready(false);
             return Err(error.context(DeliveryFailed));
         }
     };

@@ -85,6 +85,11 @@ start_binflux() { # LOG
   echo "Binflux did not connect" >&2; cat "$1" >&2; return 1
 }
 stop_binflux() { kill -INT "$binflux_pid"; wait "$binflux_pid"; binflux_pid=""; }
+http_status() { curl -s -o /dev/null -w '%{http_code}' "127.0.0.1:$metrics_port$1"; }
+wait_for_status() { # PATH CODE
+  for _ in $(seq 1 30); do [[ "$(http_status "$1")" == "$2" ]] && return 0; sleep 1; done
+  echo "$1 did not return $2 (last: $(http_status "$1"))" >&2; return 1
+}
 expect_binflux_failure() { # LOG PATTERN
   for _ in $(seq 1 60); do
     if ! kill -0 "$binflux_pid" 2>/dev/null; then
@@ -111,12 +116,14 @@ for t in $(seq 0 19); do
   mysql_exec "START TRANSACTION; INSERT INTO kf_a VALUES $values; COMMIT;"
 done
 wait_for_rows kf.all 200
+[[ "$(http_status /health)" == 200 ]] || { echo "/health is not 200" >&2; exit 1; }
+wait_for_status /ready 200
 used=$(rpk topic describe kf.all -p | awk 'NR>1 && $NF>0' | wc -l)
 (( used >= 2 )) || { echo "expected rows on several partitions, got $used" >&2; exit 1; }
 sleep 2
 stop_binflux
 (( $(checkpoint_position) > start_pos )) || { echo "checkpoint did not advance" >&2; exit 1; }
-echo "ok 1: 200 rows over $used partitions, checkpoint advanced"
+echo "ok 1: 200 rows over $used partitions, checkpoint advanced, /health and /ready 200"
 
 # 2. One transaction routed to two topics; kf_kf_b does not exist, so that produce fails.
 write_config 'kf_%{table}' primary_key
@@ -159,6 +166,8 @@ before=$(checkpoint_position)
 mysql_exec 'START TRANSACTION; INSERT INTO kf_a VALUES (3000, "retry-1"), (3001, "retry-2"); COMMIT;'
 for _ in $(seq 1 30); do grep -q 'restarting from the last acknowledged checkpoint' "$tmpdir/4.log" && break; sleep 1; done
 grep -q 'restarting from the last acknowledged checkpoint' "$tmpdir/4.log" || { echo "no delivery retry was logged" >&2; exit 1; }
+wait_for_status /ready 503
+[[ "$(http_status /health)" == 200 ]] || { echo "/health must stay 200 while retrying" >&2; exit 1; }
 # Keep the broker down across several restarts (each reconnect attempt fails too).
 sleep 15
 kill -0 "$binflux_pid" || { echo "binflux exited despite delivery_retries" >&2; cat "$tmpdir/4.log" >&2; exit 1; }
@@ -168,12 +177,13 @@ early=$(curl -fsS "127.0.0.1:$metrics_port/metrics" | awk '/^binflux_sink_restar
 "${compose[@]}" start redpanda >/dev/null
 "${compose[@]}" up -d --wait redpanda >/dev/null
 wait_for_rows kf.all 205
+wait_for_status /ready 200
 for _ in $(seq 1 30); do (( $(checkpoint_position) > before )) && break; sleep 1; done
 (( $(checkpoint_position) > before )) || { echo "checkpoint did not advance after the retried delivery" >&2; exit 1; }
 restarts=$(curl -fsS "127.0.0.1:$metrics_port/metrics" | awk '/^binflux_sink_restarts_total/ {print $2}')
 (( restarts >= 2 )) || { echo "binflux_sink_restarts_total not incremented" >&2; exit 1; }
 stop_binflux
-echo "ok 4: with delivery_retries binflux restarted $restarts time(s) on its own and delivered every row"
+echo "ok 4: with delivery_retries binflux restarted $restarts time(s) on its own and delivered every row; /ready was 503 during the outage and 200 after"
 
 success=1
 echo "Kafka failure coverage passed (multi-partition delivery, partial cross-topic failure, broker outage, delivery retries)"
