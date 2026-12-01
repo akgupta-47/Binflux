@@ -30,8 +30,9 @@ impl HttpSink {
             );
         }
         if let Some(variable) = &config.authorization_env {
-            let value = env::var(variable)
-                .with_context(|| format!("HTTP authorization environment variable {variable} is required"))?;
+            let value = env::var(variable).with_context(|| {
+                format!("HTTP authorization environment variable {variable} is required")
+            })?;
             let mut value = HeaderValue::from_str(&value)
                 .with_context(|| format!("{variable} is not a valid Authorization header value"))?;
             value.set_sensitive(true);
@@ -44,7 +45,10 @@ impl HttpSink {
             .build()
             .context("building the HTTP sink client")?;
         info!(url = %config.url, "HTTP sink configured");
-        Ok(Self { client, url: config.url.clone() })
+        Ok(Self {
+            client,
+            url: config.url.clone(),
+        })
     }
 }
 
@@ -88,7 +92,13 @@ impl Sink for HttpSink {
             .with_context(|| format!("POST {} (transaction {sequence})", self.url))?;
         let status = response.status();
         if !status.is_success() {
-            let detail: String = response.text().await.unwrap_or_default().chars().take(200).collect();
+            let detail: String = response
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect();
             bail!("HTTP sink {} answered {status}: {detail}", self.url);
         }
         Ok(())
@@ -111,7 +121,11 @@ mod tests {
     fn event(id: &str) -> CdcEvent {
         CdcEvent {
             event_id: id.into(),
-            source: SourceIdentity { database: "d".into(), table: "t".into(), server_id: 1 },
+            source: SourceIdentity {
+                database: "d".into(),
+                table: "t".into(),
+                server_id: 1,
+            },
             operation: Operation::Insert,
             timestamp_unix_seconds: 1,
             transaction_id: None,
@@ -139,14 +153,19 @@ mod tests {
                 if let Some(end) = text.find("\r\n\r\n") {
                     let length: usize = text[..end]
                         .lines()
-                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
                         .unwrap_or(0);
                     if request.len() >= end + 4 + length {
                         break;
                     }
                 }
             }
-            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
+            let reply =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
             stream.write_all(reply.as_bytes()).await.unwrap();
             String::from_utf8(request).unwrap()
         });
@@ -154,14 +173,19 @@ mod tests {
     }
 
     fn config(url: String) -> HttpConfig {
-        HttpConfig { url, ..HttpConfig::default() }
+        HttpConfig {
+            url,
+            ..HttpConfig::default()
+        }
     }
 
     #[tokio::test]
     async fn posts_one_ndjson_request_per_transaction_and_acks_on_2xx() {
         let (url, server) = serve_once("204 No Content").await;
         let sink = HttpSink::new(&config(url)).unwrap();
-        sink.write_transaction(0, &[], &[event("1:f:4:0"), event("1:f:4:1")]).await.unwrap();
+        sink.write_transaction(0, &[], &[event("1:f:4:0"), event("1:f:4:1")])
+            .await
+            .unwrap();
         let request = server.await.unwrap();
         assert!(request.starts_with("POST /cdc HTTP/1.1"));
         let lower = request.to_ascii_lowercase();
@@ -176,7 +200,10 @@ mod tests {
     async fn a_non_2xx_answer_fails_the_delivery() {
         let (url, server) = serve_once("503 Service Unavailable").await;
         let sink = HttpSink::new(&config(url)).unwrap();
-        let error = sink.write_transaction(0, &[], &[event("1:f:4:0")]).await.unwrap_err();
+        let error = sink
+            .write_transaction(0, &[], &[event("1:f:4:0")])
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("503"));
         server.await.unwrap();
     }

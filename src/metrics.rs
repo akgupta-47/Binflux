@@ -131,7 +131,9 @@ impl Metrics {
     pub fn readiness(&self) -> (bool, String) {
         let source = self.source_connected.load(Ordering::Relaxed) == 1;
         let sink = self.sink_ready.load(Ordering::Relaxed) == 1;
-        let last_checkpoint = self.last_checkpoint_timestamp_seconds.load(Ordering::Relaxed);
+        let last_checkpoint = self
+            .last_checkpoint_timestamp_seconds
+            .load(Ordering::Relaxed);
         let age = (last_checkpoint > 0).then(|| unix_seconds().saturating_sub(last_checkpoint));
         let body = serde_json::json!({
             "ready": source && sink,
@@ -283,10 +285,18 @@ fn route(path: &str, metrics: &Metrics) -> (&'static str, &'static str, String) 
         "/health" => ("200 OK", "text/plain; charset=utf-8", "ok\n".into()),
         "/ready" => {
             let (ready, body) = metrics.readiness();
-            let status = if ready { "200 OK" } else { "503 Service Unavailable" };
+            let status = if ready {
+                "200 OK"
+            } else {
+                "503 Service Unavailable"
+            };
             (status, "application/json", body)
         }
-        _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n".into()),
+        _ => (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            "not found\n".into(),
+        ),
     }
 }
 
@@ -310,14 +320,25 @@ mod tests {
         assert_eq!(status, "503 Service Unavailable");
         assert!(body.contains("\"source_connected\":false"));
         metrics.connected(true);
-        assert_eq!(super::route("/ready", &metrics).0, "503 Service Unavailable", "sink not ready yet");
+        assert_eq!(
+            super::route("/ready", &metrics).0,
+            "503 Service Unavailable",
+            "sink not ready yet"
+        );
         metrics.sink_ready(true);
         assert_eq!(super::route("/ready", &metrics).0, "200 OK");
         metrics.sink_ready(false); // delivery failed / retry backoff
-        assert_eq!(super::route("/ready", &metrics).0, "503 Service Unavailable");
+        assert_eq!(
+            super::route("/ready", &metrics).0,
+            "503 Service Unavailable"
+        );
         assert_eq!(super::route("/nope", &metrics).0, "404 Not Found");
         let exposition = super::route("/metrics", &metrics).2;
-        for name in ["binflux_sink_ready 0", "binflux_sink_in_flight_transactions 0", "binflux_sink_ack_latency_seconds_count 0"] {
+        for name in [
+            "binflux_sink_ready 0",
+            "binflux_sink_in_flight_transactions 0",
+            "binflux_sink_ack_latency_seconds_count 0",
+        ] {
             assert!(exposition.contains(name), "missing {name}");
         }
     }

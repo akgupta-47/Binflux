@@ -36,14 +36,24 @@ impl Filters {
     /// Whether row events for this table are emitted.
     pub fn table_included(&self, database: &str, table: &str) -> bool {
         let names = [database, table];
-        (self.include_databases.is_empty() || self.include_databases.iter().any(|db| db == database))
-            && (self.include_tables.is_empty() || self.include_tables.iter().any(|p| matches(p, &names)))
+        (self.include_databases.is_empty()
+            || self.include_databases.iter().any(|db| db == database))
+            && (self.include_tables.is_empty()
+                || self.include_tables.iter().any(|p| matches(p, &names)))
             && !self.exclude_tables.iter().any(|p| matches(p, &names))
     }
 
-    pub fn select_columns(&self, database: &str, table: &str, columns: &[ColumnSchema]) -> ColumnSelection {
+    pub fn select_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnSchema],
+    ) -> ColumnSelection {
         if self.exclude_columns.is_empty() {
-            return ColumnSelection { mask: None, kept_primary_keys: Vec::new() };
+            return ColumnSelection {
+                mask: None,
+                kept_primary_keys: Vec::new(),
+            };
         }
         let mut kept_primary_keys = Vec::new();
         let mask: Vec<bool> = columns
@@ -72,7 +82,11 @@ fn parse_all(patterns: &[String], parts: usize, field: &str) -> Result<Vec<Vec<S
         .map(|pattern| {
             let split: Vec<String> = pattern.split('.').map(str::to_owned).collect();
             if split.len() != parts || split.iter().any(String::is_empty) {
-                let shape = if parts == 2 { "database.table" } else { "database.table.column" };
+                let shape = if parts == 2 {
+                    "database.table"
+                } else {
+                    "database.table.column"
+                };
                 bail!("{field} entry {pattern:?} must have the form {shape} (use * as a wildcard)");
             }
             Ok(split)
@@ -111,7 +125,11 @@ fn glob(pattern: &str, name: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn source(include_tables: &[&str], exclude_tables: &[&str], exclude_columns: &[&str]) -> SourceConfig {
+    fn source(
+        include_tables: &[&str],
+        exclude_tables: &[&str],
+        exclude_columns: &[&str],
+    ) -> SourceConfig {
         let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
         SourceConfig {
             include_databases: vec!["shop".into(), "billing".into()],
@@ -145,24 +163,56 @@ mod tests {
 
     #[test]
     fn table_filters_combine_database_allowlist_include_and_exclude() {
-        let f = Filters::new(&source(&["shop.*", "billing.invoices"], &["shop.*_tmp"], &[])).unwrap();
+        let f = Filters::new(&source(
+            &["shop.*", "billing.invoices"],
+            &["shop.*_tmp"],
+            &[],
+        ))
+        .unwrap();
         assert!(f.table_included("shop", "orders"));
-        assert!(!f.table_included("shop", "orders_tmp"), "exclude wins over include");
+        assert!(
+            !f.table_included("shop", "orders_tmp"),
+            "exclude wins over include"
+        );
         assert!(f.table_included("billing", "invoices"));
-        assert!(!f.table_included("billing", "payments"), "not in include_tables");
-        assert!(!f.table_included("crm", "invoices"), "database not in include_databases");
+        assert!(
+            !f.table_included("billing", "payments"),
+            "not in include_tables"
+        );
+        assert!(
+            !f.table_included("crm", "invoices"),
+            "database not in include_databases"
+        );
         let all = Filters::new(&source(&[], &[], &[])).unwrap();
         assert!(all.table_included("billing", "payments"));
     }
 
     #[test]
     fn column_exclusion_never_drops_primary_key_columns() {
-        let f = Filters::new(&source(&[], &[], &["shop.users.*password*", "shop.users.id", "*.*.ssn"])).unwrap();
-        let columns = [column("id", true), column("email", false), column("password_hash", false), column("ssn", false)];
+        let f = Filters::new(&source(
+            &[],
+            &[],
+            &["shop.users.*password*", "shop.users.id", "*.*.ssn"],
+        ))
+        .unwrap();
+        let columns = [
+            column("id", true),
+            column("email", false),
+            column("password_hash", false),
+            column("ssn", false),
+        ];
         let selection = f.select_columns("shop", "users", &columns);
         assert_eq!(selection.mask, Some(vec![true, true, false, false]));
         assert_eq!(selection.kept_primary_keys, vec!["id".to_string()]);
-        assert!(f.select_columns("shop", "orders", &[column("id", true), column("note", false)]).mask.is_none());
+        assert!(
+            f.select_columns(
+                "shop",
+                "orders",
+                &[column("id", true), column("note", false)]
+            )
+            .mask
+            .is_none()
+        );
     }
 
     #[test]

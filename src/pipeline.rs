@@ -2,11 +2,11 @@ use crate::{
     checkpoint::{self, Checkpoint},
     checkpoint_lock::CheckpointLock,
     config::Config,
-    filter::Filters,
     event::{
         self, CdcEvent, ColumnSchema, EventPosition, EventSchema, Operation, SchemaRecord,
         SourceIdentity,
     },
+    filter::Filters,
     metrics::Metrics,
     sink::{Sink, http::HttpSink, kafka::KafkaSink, stdout::StdoutSink},
     source::{self, SharedCheckpoint, SourceMessage},
@@ -183,11 +183,20 @@ impl SchemaCache {
     /// In compact output, attach the table's schema record to the transaction
     /// that first uses this version, so it is delivered (and acknowledged)
     /// before the checkpoint can pass any row that refers to it.
-    fn note_use(&mut self, config: &Config, tx: &mut Transaction, table: &ResolvedTable, columns: &Arc<Vec<ColumnSchema>>) -> Result<()> {
+    fn note_use(
+        &mut self,
+        config: &Config,
+        tx: &mut Transaction,
+        table: &ResolvedTable,
+        columns: &Arc<Vec<ColumnSchema>>,
+    ) -> Result<()> {
         if !config.output.compact() {
             return Ok(());
         }
-        let version = table.schema_version.as_ref().context("included table has no schema version")?;
+        let version = table
+            .schema_version
+            .as_ref()
+            .context("included table has no schema version")?;
         if self.published.insert(version.clone()) {
             tx.schemas.push(SchemaRecord {
                 record_type: "schema".into(),
@@ -229,7 +238,12 @@ impl SchemaCache {
         }
         let output = match &selection.mask {
             Some(mask) => Arc::new(
-                columns.iter().zip(mask).filter(|(_, keep)| **keep).map(|(c, _)| c.clone()).collect(),
+                columns
+                    .iter()
+                    .zip(mask)
+                    .filter(|(_, keep)| **keep)
+                    .map(|(c, _)| c.clone())
+                    .collect(),
             ),
             None => Arc::new(columns.clone()),
         };
@@ -266,13 +280,19 @@ impl ResolvedTable {
     /// The binlog's present-column bitmap with excluded columns cleared.
     fn emitted<'a>(&self, included: &'a [bool]) -> std::borrow::Cow<'a, [bool]> {
         match &self.mask {
-            Some(mask) => included.iter().zip(mask.iter()).map(|(a, b)| *a && *b).collect(),
+            Some(mask) => included
+                .iter()
+                .zip(mask.iter())
+                .map(|(a, b)| *a && *b)
+                .collect(),
             None => std::borrow::Cow::Borrowed(included),
         }
     }
 
     fn output(&self) -> Result<&Arc<Vec<ColumnSchema>>> {
-        self.output.as_ref().context("included table has no output schema")
+        self.output
+            .as_ref()
+            .context("included table has no output schema")
     }
 }
 
@@ -663,7 +683,12 @@ async fn process_event(
                 .table_included(&map.database_name, &map.table_name);
             let (columns, output, mask, schema_version) = if included {
                 let schema = schema_cache.resolve(pool, &map, metrics).await?;
-                (Some(schema.columns), Some(schema.output), schema.mask, Some(schema.version))
+                (
+                    Some(schema.columns),
+                    Some(schema.output),
+                    schema.mask,
+                    Some(schema.version),
+                )
             } else {
                 (None, None, None, None)
             };
@@ -697,7 +722,11 @@ async fn process_event(
                 .context("row event has no preceding table-map metadata")?;
             if let Some(schema) = &table.columns {
                 for (row_ordinal, row) in rows.rows.into_iter().enumerate() {
-                    let after = event::row(&row.column_values, &table.emitted(&rows.included_columns), schema)?;
+                    let after = event::row(
+                        &row.column_values,
+                        &table.emitted(&rows.included_columns),
+                        schema,
+                    )?;
                     let position = event_pos()?;
                     schema_cache.note_use(config, transaction, table, table.output()?)?;
                     append_event(
@@ -803,7 +832,11 @@ async fn process_event(
                 .context("row event has no preceding table-map metadata")?;
             if let Some(schema) = &table.columns {
                 for (row_ordinal, row) in rows.rows.into_iter().enumerate() {
-                    let before = event::row(&row.column_values, &table.emitted(&rows.included_columns), schema)?;
+                    let before = event::row(
+                        &row.column_values,
+                        &table.emitted(&rows.included_columns),
+                        schema,
+                    )?;
                     let position = event_pos()?;
                     schema_cache.note_use(config, transaction, table, table.output()?)?;
                     append_event(
@@ -1192,12 +1225,19 @@ mod tests {
         assert_eq!(tx.schemas[0].record_type, "schema");
 
         let mut next = Transaction::new();
-        cache.note_use(&config, &mut next, &table, &columns).unwrap();
-        assert!(next.schemas.is_empty(), "already delivered with the earlier transaction");
+        cache
+            .note_use(&config, &mut next, &table, &columns)
+            .unwrap();
+        assert!(
+            next.schemas.is_empty(),
+            "already delivered with the earlier transaction"
+        );
 
         // After DDL, reconnect or rollback the cache is cleared and the record is re-sent.
         cache.clear();
-        cache.note_use(&config, &mut next, &table, &columns).unwrap();
+        cache
+            .note_use(&config, &mut next, &table, &columns)
+            .unwrap();
         assert_eq!(next.schemas.len(), 1);
 
         // Full output never emits separate schema records.
@@ -1231,12 +1271,27 @@ mod tests {
             },
         };
         // A new table id for the same table (every statement gets one) still hits.
-        assert!(cached.matches(&TableMapEvent { table_id: 8, ..map.clone() }));
+        assert!(cached.matches(&TableMapEvent {
+            table_id: 8,
+            ..map.clone()
+        }));
         // Same width but a changed type, length or nullability forces a reload.
-        assert!(!cached.matches(&TableMapEvent { column_types: vec![8, 15], ..map.clone() }));
-        assert!(!cached.matches(&TableMapEvent { column_metas: vec![0, 1020], ..map.clone() }));
-        assert!(!cached.matches(&TableMapEvent { null_bits: vec![true, true], ..map.clone() }));
-        assert!(!cached.matches(&TableMapEvent { column_types: vec![3], ..map }));
+        assert!(!cached.matches(&TableMapEvent {
+            column_types: vec![8, 15],
+            ..map.clone()
+        }));
+        assert!(!cached.matches(&TableMapEvent {
+            column_metas: vec![0, 1020],
+            ..map.clone()
+        }));
+        assert!(!cached.matches(&TableMapEvent {
+            null_bits: vec![true, true],
+            ..map.clone()
+        }));
+        assert!(!cached.matches(&TableMapEvent {
+            column_types: vec![3],
+            ..map
+        }));
     }
 
     struct TestSink {
@@ -1391,7 +1446,12 @@ mod tests {
             _schemas: &[SchemaRecord],
             _events: &[CdcEvent],
         ) -> Result<()> {
-            let gate = self.gates.lock().unwrap().remove(&sequence).expect("gate per sequence");
+            let gate = self
+                .gates
+                .lock()
+                .unwrap()
+                .remove(&sequence)
+                .expect("gate per sequence");
             gate.await.expect("test keeps every gate sender")
         }
         async fn flush(&self) -> Result<()> {
@@ -1421,7 +1481,9 @@ mod tests {
                 gates.insert(sequence, gate);
                 releases.push(Some(release));
             }
-            let sink: Arc<dyn Sink> = Arc::new(GatedSink { gates: Mutex::new(gates) });
+            let sink: Arc<dyn Sink> = Arc::new(GatedSink {
+                gates: Mutex::new(gates),
+            });
             let mut harness = Self {
                 sink,
                 releases,
@@ -1464,13 +1526,28 @@ mod tests {
 
         /// Complete one delivery and apply its result, as the pipeline loop does.
         async fn ack(&mut self, sequence: usize, result: Result<()>) -> Result<()> {
-            self.releases[sequence].take().unwrap().send(result).ok().unwrap();
+            self.releases[sequence]
+                .take()
+                .unwrap()
+                .send(result)
+                .ok()
+                .unwrap();
             let joined = self.delivery_tasks.join_next().await;
-            apply_delivery_result(joined, &mut self.pending, &mut self.writer, &self.shared, &self.metrics)
+            apply_delivery_result(
+                joined,
+                &mut self.pending,
+                &mut self.writer,
+                &self.shared,
+                &self.metrics,
+            )
         }
 
         fn checkpoint(&self) -> Option<u32> {
-            self.shared.lock().unwrap().as_ref().map(|cp| cp.binlog_position)
+            self.shared
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|cp| cp.binlog_position)
         }
     }
 
@@ -1478,14 +1555,28 @@ mod tests {
     async fn out_of_order_acknowledgements_advance_the_checkpoint_in_source_order() {
         let mut h = GatedHarness::commit_all(&[100, 200, 300]).await;
         h.ack(2, Ok(())).await.unwrap();
-        assert_eq!(h.checkpoint(), None, "a later ack must not pass earlier unacked work");
+        assert_eq!(
+            h.checkpoint(),
+            None,
+            "a later ack must not pass earlier unacked work"
+        );
         h.ack(1, Ok(())).await.unwrap();
         assert_eq!(h.checkpoint(), None);
         h.ack(0, Ok(())).await.unwrap();
-        assert_eq!(h.checkpoint(), Some(300), "all three now acknowledged in order");
+        assert_eq!(
+            h.checkpoint(),
+            Some(300),
+            "all three now acknowledged in order"
+        );
         assert!(h.pending.is_empty());
         h.writer.flush(&h.metrics).unwrap();
-        assert_eq!(checkpoint::load(&h.writer.path).unwrap().unwrap().binlog_position, 300);
+        assert_eq!(
+            checkpoint::load(&h.writer.path)
+                .unwrap()
+                .unwrap()
+                .binlog_position,
+            300
+        );
     }
 
     #[tokio::test]
@@ -1497,11 +1588,22 @@ mod tests {
         assert_eq!(h.checkpoint(), Some(100));
         // Transaction 1 fails on one partition: the pipeline must stop with an
         // error and the durable checkpoint must not pass position 100.
-        let error = h.ack(1, Err(anyhow::anyhow!("partition 7 rejected the batch"))).await;
+        let error = h
+            .ack(1, Err(anyhow::anyhow!("partition 7 rejected the batch")))
+            .await;
         let error = error.unwrap_err();
-        assert!(error.downcast_ref::<DeliveryFailed>().is_some(), "classified for pipeline.delivery_retries");
+        assert!(
+            error.downcast_ref::<DeliveryFailed>().is_some(),
+            "classified for pipeline.delivery_retries"
+        );
         assert_eq!(h.checkpoint(), Some(100));
         h.writer.flush(&h.metrics).unwrap();
-        assert_eq!(checkpoint::load(&h.writer.path).unwrap().unwrap().binlog_position, 100);
+        assert_eq!(
+            checkpoint::load(&h.writer.path)
+                .unwrap()
+                .unwrap()
+                .binlog_position,
+            100
+        );
     }
 }

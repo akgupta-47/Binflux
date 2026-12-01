@@ -121,7 +121,10 @@ pub fn row(
 
 /// Keep only the columns of an UPDATE `before` image whose value differs from
 /// (or is absent in) the `after` image.
-pub fn changed_columns(before: Map<String, Value>, after: &Map<String, Value>) -> Map<String, Value> {
+pub fn changed_columns(
+    before: Map<String, Value>,
+    after: &Map<String, Value>,
+) -> Map<String, Value> {
     before
         .into_iter()
         .filter(|(name, value)| after.get(name) != Some(value))
@@ -183,7 +186,11 @@ mod tests {
     fn hidden_schema_and_absent_position_are_not_serialized() {
         let mut event = CdcEvent {
             event_id: "1:f:4:0".into(),
-            source: SourceIdentity { database: "d".into(), table: "t".into(), server_id: 1 },
+            source: SourceIdentity {
+                database: "d".into(),
+                table: "t".into(),
+                server_id: 1,
+            },
             operation: Operation::Insert,
             timestamp_unix_seconds: 0,
             transaction_id: None,
@@ -198,7 +205,10 @@ mod tests {
                 }]),
                 embedded: true,
             },
-            position: Some(EventPosition { binlog_file: "f".into(), binlog_position: 4 }),
+            position: Some(EventPosition {
+                binlog_file: "f".into(),
+                binlog_position: 4,
+            }),
             row_ordinal: 0,
             before: None,
             after: Some(Map::new()),

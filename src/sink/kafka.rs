@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{TimeZone, Utc};
 use futures::future::join_all;
 use rskafka::{
+    BackoffConfig,
     client::{
         Client, ClientBuilder, Credentials, SaslConfig,
         partition::{Compression, UnknownTopicHandling},
@@ -15,7 +16,6 @@ use rskafka::{
         },
     },
     record::Record,
-    BackoffConfig,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -254,7 +254,9 @@ impl KafkaSink {
                 ),
             )
             .await
-            .with_context(|| format!("timed out opening Kafka topic {topic} partition {partition_id}"))?
+            .with_context(|| {
+                format!("timed out opening Kafka topic {topic} partition {partition_id}")
+            })?
             .with_context(|| format!("opening Kafka topic {topic} partition {partition_id}"))?,
         );
         let (sender, mut receiver) = mpsc::channel::<PartitionWrite>(32);
@@ -407,7 +409,8 @@ impl Sink for KafkaSink {
                     Record {
                         key: Some(key.clone()),
                         value: Some(
-                            serde_json::to_vec(schema).context("serializing Kafka schema record")?,
+                            serde_json::to_vec(schema)
+                                .context("serializing Kafka schema record")?,
                         ),
                         headers: BTreeMap::from([(
                             "binflux-record-type".to_owned(),

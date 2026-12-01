@@ -335,9 +335,12 @@ impl Config {
             bail!("kafka.linger_ms must be at most 1000");
         }
         if self.pipeline.delivery_retry_initial_delay_ms == 0
-            || self.pipeline.delivery_retry_max_delay_ms < self.pipeline.delivery_retry_initial_delay_ms
+            || self.pipeline.delivery_retry_max_delay_ms
+                < self.pipeline.delivery_retry_initial_delay_ms
         {
-            bail!("pipeline.delivery_retry_initial_delay_ms must be nonzero and not exceed delivery_retry_max_delay_ms");
+            bail!(
+                "pipeline.delivery_retry_initial_delay_ms must be nonzero and not exceed delivery_retry_max_delay_ms"
+            );
         }
         if !self.http.url.is_empty() {
             let url = Url::parse(&self.http.url).context("http.url is not a valid URL")?;
@@ -356,7 +359,9 @@ impl Config {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)))
         {
-            bail!("output.schema_topic must be a valid Kafka topic name when output.format is compact");
+            bail!(
+                "output.schema_topic must be a valid Kafka topic name when output.format is compact"
+            );
         }
         if self.kafka.sasl_username_env.is_some() != self.kafka.sasl_password_env.is_some()
             || self.kafka.sasl_username_env.is_some() != self.kafka.sasl_mechanism.is_some()
