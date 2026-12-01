@@ -1,6 +1,6 @@
 use crate::{
     config::KafkaConfig,
-    event::{CdcEvent, EncodedEvent, Operation, SchemaRecord},
+    event::{CdcEvent, Operation, SchemaRecord},
 };
 use anyhow::{Context, Result, bail};
 use chrono::{TimeZone, Utc};
@@ -363,7 +363,7 @@ impl Sink for KafkaSink {
         &self,
         sequence: usize,
         schemas: &[SchemaRecord],
-        events: Vec<EncodedEvent>,
+        events: &[CdcEvent],
     ) -> Result<()> {
         let mut batches: Vec<(String, Vec<(Record, Vec<u8>)>)> = Vec::new();
         if !schemas.is_empty() {
@@ -388,8 +388,8 @@ impl Sink for KafkaSink {
             }
             batches.push((self.schema_topic.clone(), records));
         }
-        for EncodedEvent { event, json: payload } in events {
-            let event = &event;
+        for event in events {
+            let payload = serde_json::to_vec(event).context("serializing Kafka CDC record")?;
             let primary_key = primary_key(event)?;
             let key = primary_key
                 .clone()

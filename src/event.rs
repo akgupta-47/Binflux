@@ -43,22 +43,6 @@ pub struct CdcEvent {
     pub after: Option<Map<String, Value>>,
 }
 
-/// A row event together with its JSON encoding. The pipeline serializes each
-/// event exactly once (it needs the size for transaction limits); sinks write
-/// these bytes instead of serializing again.
-#[derive(Clone, Debug)]
-pub struct EncodedEvent {
-    pub event: CdcEvent,
-    pub json: Vec<u8>,
-}
-
-impl EncodedEvent {
-    pub fn new(event: CdcEvent) -> serde_json::Result<Self> {
-        let json = serde_json::to_vec(&event)?;
-        Ok(Self { event, json })
-    }
-}
-
 /// Shared column metadata for one schema version plus whether rows embed it.
 #[derive(Clone, Debug, Default)]
 pub struct EventSchema {

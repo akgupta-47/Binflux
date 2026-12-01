@@ -1,7 +1,7 @@
 pub mod kafka;
 pub mod stdout;
 
-use crate::event::{EncodedEvent, SchemaRecord};
+use crate::event::{CdcEvent, SchemaRecord};
 use anyhow::Result;
 
 #[async_trait::async_trait]
@@ -12,7 +12,7 @@ pub trait Sink: Send + Sync {
         &self,
         sequence: usize,
         schemas: &[SchemaRecord],
-        events: Vec<EncodedEvent>,
+        events: &[CdcEvent],
     ) -> Result<()>;
     async fn flush(&self) -> Result<()>;
     async fn close(&self) -> Result<()> {
