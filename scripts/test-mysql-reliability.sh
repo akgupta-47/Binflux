@@ -71,6 +71,8 @@ mysql_root() {
   "${compose[@]}" exec -T mysql sh -c \
     'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h127.0.0.1 -uroot -N -B' <<<"$1"
 }
+# SHOW BINARY LOG STATUS exists from MySQL 8.2; 8.0 only has SHOW MASTER STATUS.
+binlog_status() { mysql_root 'SHOW BINARY LOG STATUS;' 2>/dev/null || mysql_root 'SHOW MASTER STATUS;'; }
 wait_for_mysql() {
   for _ in $(seq 1 60); do
     if mysql_root 'SELECT 1;' >/dev/null 2>&1; then return 0; fi
@@ -225,9 +227,9 @@ assert [e["after"]["id"] for e in large] == list(range(1000, 6000))
 PY
 
 # Rotation must switch the durable filename and continue delivery.
-old_binlog="$(mysql_root 'SHOW BINARY LOG STATUS;' | awk '{print $1}')"
+old_binlog="$(binlog_status | awk '{print $1}')"
 mysql_root 'FLUSH BINARY LOGS;'
-new_binlog="$(mysql_root 'SHOW BINARY LOG STATUS;' | awk '{print $1}')"
+new_binlog="$(binlog_status | awk '{print $1}')"
 [[ "$new_binlog" != "$old_binlog" ]]
 mysql_exec 'INSERT INTO cdc_reliability VALUES (6, "after-rotation");'
 wait_for_lines "$tmpdir/smoke.jsonl" 5009

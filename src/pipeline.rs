@@ -6,8 +6,9 @@ use crate::{
         self, CdcEvent, ColumnSchema, EventPosition, EventSchema, Operation, SchemaRecord,
         SourceIdentity,
     },
+    filter::Filters,
     metrics::Metrics,
-    sink::{Sink, kafka::KafkaSink, stdout::StdoutSink},
+    sink::{Sink, http::HttpSink, kafka::KafkaSink, stdout::StdoutSink},
     source::{self, SharedCheckpoint, SourceMessage},
 };
 use anyhow::{Context, Result, bail};
@@ -140,6 +141,7 @@ impl CheckpointWriter {
 /// schema change that DDL detection missed still forces a reload.
 #[derive(Default)]
 struct SchemaCache {
+    filters: Filters,
     tables: HashMap<(String, String), CachedSchema>,
     /// Schema versions already handed to the sink in compact output (this run).
     published: HashSet<String>,
@@ -149,7 +151,18 @@ struct CachedSchema {
     column_types: Vec<u8>,
     column_metas: Vec<u16>,
     null_bits: Vec<bool>,
+    schema: TableSchema,
+}
+
+/// A table's decoded columns plus what is emitted after `exclude_columns`.
+#[derive(Clone)]
+struct TableSchema {
+    /// Every column, in binlog order: used to decode row images.
     columns: Arc<Vec<ColumnSchema>>,
+    /// Emitted columns: embedded in rows, sent as schema records, used for keys.
+    output: Arc<Vec<ColumnSchema>>,
+    /// Per-column emit flags; `None` when every column is emitted.
+    mask: Option<Arc<Vec<bool>>>,
     version: String,
 }
 
@@ -170,11 +183,20 @@ impl SchemaCache {
     /// In compact output, attach the table's schema record to the transaction
     /// that first uses this version, so it is delivered (and acknowledged)
     /// before the checkpoint can pass any row that refers to it.
-    fn note_use(&mut self, config: &Config, tx: &mut Transaction, table: &ResolvedTable, columns: &Arc<Vec<ColumnSchema>>) -> Result<()> {
+    fn note_use(
+        &mut self,
+        config: &Config,
+        tx: &mut Transaction,
+        table: &ResolvedTable,
+        columns: &Arc<Vec<ColumnSchema>>,
+    ) -> Result<()> {
         if !config.output.compact() {
             return Ok(());
         }
-        let version = table.schema_version.as_ref().context("included table has no schema version")?;
+        let version = table
+            .schema_version
+            .as_ref()
+            .context("included table has no schema version")?;
         if self.published.insert(version.clone()) {
             tx.schemas.push(SchemaRecord {
                 record_type: "schema".into(),
@@ -192,29 +214,55 @@ impl SchemaCache {
         pool: &Pool,
         map: &TableMapEvent,
         metrics: &Metrics,
-    ) -> Result<(Arc<Vec<ColumnSchema>>, String)> {
+    ) -> Result<TableSchema> {
         let key = (map.database_name.clone(), map.table_name.clone());
         if let Some(cached) = self.tables.get(&key)
             && cached.matches(map)
         {
-            return Ok((cached.columns.clone(), cached.version.clone()));
+            return Ok(cached.schema.clone());
         }
         metrics.schema_version_seen();
         let started = Instant::now();
         let (columns, version) = load_schema(pool, map).await?;
-        let columns = Arc::new(columns);
         metrics.schema_load(started.elapsed());
+        let selection = self
+            .filters
+            .select_columns(&map.database_name, &map.table_name, &columns);
+        if !selection.kept_primary_keys.is_empty() {
+            warn!(
+                database = %map.database_name,
+                table = %map.table_name,
+                columns = ?selection.kept_primary_keys,
+                "source.exclude_columns matches primary-key columns; they are kept"
+            );
+        }
+        let output = match &selection.mask {
+            Some(mask) => Arc::new(
+                columns
+                    .iter()
+                    .zip(mask)
+                    .filter(|(_, keep)| **keep)
+                    .map(|(c, _)| c.clone())
+                    .collect(),
+            ),
+            None => Arc::new(columns.clone()),
+        };
+        let schema = TableSchema {
+            columns: Arc::new(columns),
+            output,
+            mask: selection.mask.map(Arc::new),
+            version,
+        };
         self.tables.insert(
             key,
             CachedSchema {
                 column_types: map.column_types.clone(),
                 column_metas: map.column_metas.clone(),
                 null_bits: map.null_bits.clone(),
-                columns: columns.clone(),
-                version: version.clone(),
+                schema: schema.clone(),
             },
         );
-        Ok((columns, version))
+        Ok(schema)
     }
 }
 
@@ -223,12 +271,110 @@ struct ResolvedTable {
     database: String,
     table: String,
     columns: Option<Arc<Vec<ColumnSchema>>>,
+    output: Option<Arc<Vec<ColumnSchema>>>,
+    mask: Option<Arc<Vec<bool>>>,
     schema_version: Option<String>,
+}
+
+impl ResolvedTable {
+    /// The binlog's present-column bitmap with excluded columns cleared.
+    fn emitted<'a>(&self, included: &'a [bool]) -> std::borrow::Cow<'a, [bool]> {
+        match &self.mask {
+            Some(mask) => included
+                .iter()
+                .zip(mask.iter())
+                .map(|(a, b)| *a && *b)
+                .collect(),
+            None => std::borrow::Cow::Borrowed(included),
+        }
+    }
+
+    fn output(&self) -> Result<&Arc<Vec<ColumnSchema>>> {
+        self.output
+            .as_ref()
+            .context("included table has no output schema")
+    }
+}
+
+/// Marks a failed sink delivery, the only error that `pipeline.delivery_retries`
+/// restarts from the checkpoint. Its text is the error's top-level message.
+#[derive(Debug)]
+struct DeliveryFailed;
+
+impl std::fmt::Display for DeliveryFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("transaction delivery failed")
+    }
 }
 
 pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> {
     let path = Path::new(&config.checkpoint.path).to_path_buf();
     let _checkpoint_lock = CheckpointLock::acquire(&path)?;
+    let metrics = Arc::new(Metrics::default());
+    let _metrics_server = if let Some(address) = config.metrics.listen_address.clone() {
+        Some(metrics.clone().serve(address).await?)
+    } else {
+        None
+    };
+    let initial_delay = Duration::from_millis(config.pipeline.delivery_retry_initial_delay_ms);
+    let max_delay = Duration::from_millis(config.pipeline.delivery_retry_max_delay_ms);
+    let mut delay = initial_delay;
+    let mut attempts = 0u32;
+    loop {
+        let delivered_before = metrics.transactions_delivered();
+        let result = session(&config, sink_kind, &path, &metrics).await;
+        // Between sessions nothing is connected; /ready reports that.
+        metrics.connected(false);
+        metrics.sink_ready(false);
+        metrics.in_flight(0);
+        let error = match result {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        if error.downcast_ref::<DeliveryFailed>().is_none() {
+            return Err(error);
+        }
+        // A session that delivered anything made progress: start counting again.
+        if metrics.transactions_delivered() > delivered_before {
+            attempts = 0;
+            delay = initial_delay;
+        }
+        if attempts >= config.pipeline.delivery_retries {
+            return Err(error);
+        }
+        attempts += 1;
+        metrics.sink_restarted();
+        warn!(
+            error = %format!("{error:#}"),
+            attempt = attempts,
+            max_attempts = config.pipeline.delivery_retries,
+            delay_ms = delay.as_millis() as u64,
+            "delivery failed; restarting from the last acknowledged checkpoint"
+        );
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = shutdown_signal() => {
+                info!("shutdown requested during delivery retry backoff");
+                return Ok(());
+            }
+        }
+        delay = (delay * 2).min(max_delay);
+    }
+}
+
+/// One source-to-sink session: reads from the durable checkpoint, delivers,
+/// and returns on shutdown or the first error. Delivery failures leave the
+/// checkpoint at the last acknowledged transaction, so a new session replays
+/// everything after it in source order.
+async fn session(
+    config: &Config,
+    sink_kind: crate::cli::SinkKind,
+    path: &Path,
+    metrics: &Arc<Metrics>,
+) -> Result<()> {
+    let config = config.clone();
+    let path = path.to_path_buf();
+    let metrics = metrics.clone();
     let pool = source::query_pool(&config)?;
     let initial_checkpoint = checkpoint::load(&path)?;
     let initial_gtid_set = if config.source.gtid_restart {
@@ -241,12 +387,6 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
     } else {
         None
     };
-    let metrics = Arc::new(Metrics::default());
-    let _metrics_server = if let Some(address) = config.metrics.listen_address.clone() {
-        Some(metrics.clone().serve(address).await?)
-    } else {
-        None
-    };
     let shared: SharedCheckpoint = Arc::new(Mutex::new(initial_checkpoint.clone()));
     let mut checkpoint_writer = CheckpointWriter::new(
         path,
@@ -256,13 +396,27 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
     let (tx, mut rx) = mpsc::channel(config.pipeline.channel_capacity);
     let mut transaction = Transaction::new();
     let mut table_maps: HashMap<u64, ResolvedTable> = HashMap::new();
-    let mut schema_cache = SchemaCache::default();
-    let mut current_file = initial_checkpoint.as_ref().map(|c| c.binlog_file.clone());
-    let sink: Arc<dyn Sink> = if matches!(sink_kind, crate::cli::SinkKind::Kafka) {
-        Arc::new(KafkaSink::new(&config.kafka, &config.output.schema_topic).await?)
-    } else {
-        Arc::new(StdoutSink::new(io::stdout()))
+    let mut schema_cache = SchemaCache {
+        filters: Filters::new(&config.source)?,
+        ..SchemaCache::default()
     };
+    let mut current_file = initial_checkpoint.as_ref().map(|c| c.binlog_file.clone());
+    let sink: Arc<dyn Sink> = match sink_kind {
+        // An unreachable broker is a delivery failure too, so it is retried.
+        crate::cli::SinkKind::Kafka => Arc::new(
+            KafkaSink::new(&config.kafka, &config.output.schema_topic)
+                .await
+                .context(DeliveryFailed)?,
+        ),
+        crate::cli::SinkKind::Http => {
+            if config.http.url.is_empty() {
+                bail!("--sink http requires http.url");
+            }
+            Arc::new(HttpSink::new(&config.http)?)
+        }
+        crate::cli::SinkKind::Stdout => Arc::new(StdoutSink::new(io::stdout())),
+    };
+    metrics.sink_ready(true);
     let _reader = source::spawn(
         config.clone(),
         shared.clone(),
@@ -351,6 +505,7 @@ pub async fn run(config: Config, sink_kind: crate::cli::SinkKind) -> Result<()> 
                 }
             }
         }
+        metrics.in_flight(pending_deliveries.len());
     }
     drain_deliveries(
         &mut delivery_tasks,
@@ -523,17 +678,19 @@ async fn process_event(
             }
         }
         EventData::TableMap(map) => {
-            let included = config.source.include_databases.is_empty()
-                || config
-                    .source
-                    .include_databases
-                    .iter()
-                    .any(|db| db == &map.database_name);
-            let (columns, schema_version) = if included {
-                let (columns, version) = schema_cache.resolve(pool, &map, metrics).await?;
-                (Some(columns), Some(version))
+            let included = schema_cache
+                .filters
+                .table_included(&map.database_name, &map.table_name);
+            let (columns, output, mask, schema_version) = if included {
+                let schema = schema_cache.resolve(pool, &map, metrics).await?;
+                (
+                    Some(schema.columns),
+                    Some(schema.output),
+                    schema.mask,
+                    Some(schema.version),
+                )
             } else {
-                (None, None)
+                (None, None, None, None)
             };
             if let Some(cols) = &columns
                 && cols.len() != map.column_types.len()
@@ -552,6 +709,8 @@ async fn process_event(
                     database: map.database_name,
                     table: map.table_name,
                     columns,
+                    output,
+                    mask,
                     schema_version,
                 },
             );
@@ -563,9 +722,13 @@ async fn process_event(
                 .context("row event has no preceding table-map metadata")?;
             if let Some(schema) = &table.columns {
                 for (row_ordinal, row) in rows.rows.into_iter().enumerate() {
-                    let after = event::row(&row.column_values, &rows.included_columns, schema)?;
+                    let after = event::row(
+                        &row.column_values,
+                        &table.emitted(&rows.included_columns),
+                        schema,
+                    )?;
                     let position = event_pos()?;
-                    schema_cache.note_use(config, transaction, table, schema)?;
+                    schema_cache.note_use(config, transaction, table, table.output()?)?;
                     append_event(
                         config,
                         transaction,
@@ -590,7 +753,7 @@ async fn process_event(
                                 .clone()
                                 .context("included table has no schema version")?,
                             schema: EventSchema {
-                                columns: schema.clone(),
+                                columns: table.output()?.clone(),
                                 embedded: !config.output.compact(),
                             },
                             position: config.output.include_position().then_some(position),
@@ -609,17 +772,23 @@ async fn process_event(
                 .context("row event has no preceding table-map metadata")?;
             if let Some(schema) = &table.columns {
                 for (row_ordinal, (before, after)) in rows.rows.into_iter().enumerate() {
-                    let before =
-                        event::row(&before.column_values, &rows.included_columns_before, schema)?;
-                    let after =
-                        event::row(&after.column_values, &rows.included_columns_after, schema)?;
+                    let before = event::row(
+                        &before.column_values,
+                        &table.emitted(&rows.included_columns_before),
+                        schema,
+                    )?;
+                    let after = event::row(
+                        &after.column_values,
+                        &table.emitted(&rows.included_columns_after),
+                        schema,
+                    )?;
                     let before = if config.output.compact() {
                         event::changed_columns(before, &after)
                     } else {
                         before
                     };
                     let position = event_pos()?;
-                    schema_cache.note_use(config, transaction, table, schema)?;
+                    schema_cache.note_use(config, transaction, table, table.output()?)?;
                     append_event(
                         config,
                         transaction,
@@ -644,7 +813,7 @@ async fn process_event(
                                 .clone()
                                 .context("included table has no schema version")?,
                             schema: EventSchema {
-                                columns: schema.clone(),
+                                columns: table.output()?.clone(),
                                 embedded: !config.output.compact(),
                             },
                             position: config.output.include_position().then_some(position),
@@ -663,9 +832,13 @@ async fn process_event(
                 .context("row event has no preceding table-map metadata")?;
             if let Some(schema) = &table.columns {
                 for (row_ordinal, row) in rows.rows.into_iter().enumerate() {
-                    let before = event::row(&row.column_values, &rows.included_columns, schema)?;
+                    let before = event::row(
+                        &row.column_values,
+                        &table.emitted(&rows.included_columns),
+                        schema,
+                    )?;
                     let position = event_pos()?;
-                    schema_cache.note_use(config, transaction, table, schema)?;
+                    schema_cache.note_use(config, transaction, table, table.output()?)?;
                     append_event(
                         config,
                         transaction,
@@ -690,7 +863,7 @@ async fn process_event(
                                 .clone()
                                 .context("included table has no schema version")?,
                             schema: EventSchema {
-                                columns: schema.clone(),
+                                columns: table.output()?.clone(),
                                 embedded: !config.output.compact(),
                             },
                             position: config.output.include_position().then_some(position),
@@ -728,6 +901,9 @@ async fn process_event(
     Ok(())
 }
 
+/// information_schema.columns: name, column type, charset, data type, key.
+type SchemaRow = (String, String, Option<String>, String, Option<String>);
+
 async fn load_schema(pool: &Pool, map: &TableMapEvent) -> Result<(Vec<ColumnSchema>, String)> {
     let mut conn = pool.get_conn().await.with_context(|| {
         format!(
@@ -735,7 +911,7 @@ async fn load_schema(pool: &Pool, map: &TableMapEvent) -> Result<(Vec<ColumnSche
             map.database_name, map.table_name
         )
     })?;
-    let rows: Vec<(String, String, Option<String>, String, Option<String>)> = conn.exec(
+    let rows: Vec<SchemaRow> = conn.exec(
         "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME, DATA_TYPE, COLUMN_KEY FROM information_schema.columns WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
         (&map.database_name, &map.table_name),
     ).await.with_context(|| format!("querying schema for {}.{}", map.database_name, map.table_name))?;
@@ -855,7 +1031,16 @@ fn apply_delivery_result(
 ) -> Result<()> {
     let task_result = result.context("Kafka delivery worker ended unexpectedly")?;
     let delivery_result = task_result.context("Kafka delivery worker panicked")?;
-    let (sequence, event_count) = delivery_result.context("Kafka transaction delivery failed")?;
+    let (sequence, event_count) = match delivery_result {
+        Ok(delivered) => delivered,
+        Err(error) => {
+            // Persist the acknowledged progress so a restart replays as little as possible.
+            checkpoint_writer.flush(metrics)?;
+            metrics.delivery_failed();
+            metrics.sink_ready(false);
+            return Err(error.context(DeliveryFailed));
+        }
+    };
     let delivery = pending
         .iter_mut()
         .find(|delivery| delivery.sequence == sequence)
@@ -1031,6 +1216,8 @@ mod tests {
             database: "d".into(),
             table: "t".into(),
             columns: Some(columns.clone()),
+            output: Some(columns.clone()),
+            mask: None,
             schema_version: Some("sha256:v1".into()),
         };
         let mut cache = SchemaCache::default();
@@ -1041,12 +1228,19 @@ mod tests {
         assert_eq!(tx.schemas[0].record_type, "schema");
 
         let mut next = Transaction::new();
-        cache.note_use(&config, &mut next, &table, &columns).unwrap();
-        assert!(next.schemas.is_empty(), "already delivered with the earlier transaction");
+        cache
+            .note_use(&config, &mut next, &table, &columns)
+            .unwrap();
+        assert!(
+            next.schemas.is_empty(),
+            "already delivered with the earlier transaction"
+        );
 
         // After DDL, reconnect or rollback the cache is cleared and the record is re-sent.
         cache.clear();
-        cache.note_use(&config, &mut next, &table, &columns).unwrap();
+        cache
+            .note_use(&config, &mut next, &table, &columns)
+            .unwrap();
         assert_eq!(next.schemas.len(), 1);
 
         // Full output never emits separate schema records.
@@ -1072,16 +1266,35 @@ mod tests {
             column_types: map.column_types.clone(),
             column_metas: map.column_metas.clone(),
             null_bits: map.null_bits.clone(),
-            columns: Arc::new(Vec::new()),
-            version: "sha256:x".into(),
+            schema: TableSchema {
+                columns: Arc::new(Vec::new()),
+                output: Arc::new(Vec::new()),
+                mask: None,
+                version: "sha256:x".into(),
+            },
         };
         // A new table id for the same table (every statement gets one) still hits.
-        assert!(cached.matches(&TableMapEvent { table_id: 8, ..map.clone() }));
+        assert!(cached.matches(&TableMapEvent {
+            table_id: 8,
+            ..map.clone()
+        }));
         // Same width but a changed type, length or nullability forces a reload.
-        assert!(!cached.matches(&TableMapEvent { column_types: vec![8, 15], ..map.clone() }));
-        assert!(!cached.matches(&TableMapEvent { column_metas: vec![0, 1020], ..map.clone() }));
-        assert!(!cached.matches(&TableMapEvent { null_bits: vec![true, true], ..map.clone() }));
-        assert!(!cached.matches(&TableMapEvent { column_types: vec![3], ..map }));
+        assert!(!cached.matches(&TableMapEvent {
+            column_types: vec![8, 15],
+            ..map.clone()
+        }));
+        assert!(!cached.matches(&TableMapEvent {
+            column_metas: vec![0, 1020],
+            ..map.clone()
+        }));
+        assert!(!cached.matches(&TableMapEvent {
+            null_bits: vec![true, true],
+            ..map.clone()
+        }));
+        assert!(!cached.matches(&TableMapEvent {
+            column_types: vec![3],
+            ..map
+        }));
     }
 
     struct TestSink {
@@ -1218,6 +1431,182 @@ mod tests {
         assert_eq!(
             checkpoint::load(&path).unwrap().unwrap().binlog_position,
             99
+        );
+    }
+
+    /// A sink whose transaction deliveries complete only when the test releases
+    /// them, in any order and with any result, like acknowledgements arriving
+    /// from different Kafka partitions.
+    struct GatedSink {
+        gates: Mutex<HashMap<usize, tokio::sync::oneshot::Receiver<Result<()>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Sink for GatedSink {
+        async fn write_transaction(
+            &self,
+            sequence: usize,
+            _schemas: &[SchemaRecord],
+            _events: &[CdcEvent],
+        ) -> Result<()> {
+            let gate = self
+                .gates
+                .lock()
+                .unwrap()
+                .remove(&sequence)
+                .expect("gate per sequence");
+            gate.await.expect("test keeps every gate sender")
+        }
+        async fn flush(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct GatedHarness {
+        sink: Arc<dyn Sink>,
+        releases: Vec<Option<tokio::sync::oneshot::Sender<Result<()>>>>,
+        delivery_tasks: JoinSet<Result<(usize, usize)>>,
+        pending: VecDeque<PendingDelivery>,
+        writer: CheckpointWriter,
+        shared: SharedCheckpoint,
+        metrics: Metrics,
+        _dir: tempfile::TempDir,
+    }
+
+    impl GatedHarness {
+        /// Commit `positions.len()` transactions, one per binlog position.
+        async fn commit_all(positions: &[u32]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut gates = HashMap::new();
+            let mut releases = Vec::new();
+            for sequence in 0..positions.len() {
+                let (release, gate) = tokio::sync::oneshot::channel();
+                gates.insert(sequence, gate);
+                releases.push(Some(release));
+            }
+            let sink: Arc<dyn Sink> = Arc::new(GatedSink {
+                gates: Mutex::new(gates),
+            });
+            let mut harness = Self {
+                sink,
+                releases,
+                delivery_tasks: JoinSet::new(),
+                pending: VecDeque::new(),
+                writer: CheckpointWriter::new(dir.path().join("cp.json"), None, Duration::ZERO),
+                shared: Arc::new(Mutex::new(None)),
+                metrics: Metrics::default(),
+                _dir: dir,
+            };
+            let mut next_sequence = 0;
+            let mut planned = None;
+            for &position in positions {
+                let mut tx = Transaction::new();
+                tx.begin(None, None).unwrap();
+                let header = EventHeader {
+                    timestamp: 1,
+                    event_type: 16,
+                    server_id: 1,
+                    event_length: 27,
+                    next_event_position: position,
+                    event_flags: 0,
+                };
+                commit(
+                    &harness.sink,
+                    &mut tx,
+                    &mut planned,
+                    &mut harness.delivery_tasks,
+                    &mut harness.pending,
+                    &mut next_sequence,
+                    &header,
+                    &Some("bin.000001".into()),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            harness
+        }
+
+        /// Complete one delivery and apply its result, as the pipeline loop does.
+        async fn ack(&mut self, sequence: usize, result: Result<()>) -> Result<()> {
+            self.releases[sequence]
+                .take()
+                .unwrap()
+                .send(result)
+                .ok()
+                .unwrap();
+            let joined = self.delivery_tasks.join_next().await;
+            apply_delivery_result(
+                joined,
+                &mut self.pending,
+                &mut self.writer,
+                &self.shared,
+                &self.metrics,
+            )
+        }
+
+        fn checkpoint(&self) -> Option<u32> {
+            self.shared
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|cp| cp.binlog_position)
+        }
+    }
+
+    #[tokio::test]
+    async fn out_of_order_acknowledgements_advance_the_checkpoint_in_source_order() {
+        let mut h = GatedHarness::commit_all(&[100, 200, 300]).await;
+        h.ack(2, Ok(())).await.unwrap();
+        assert_eq!(
+            h.checkpoint(),
+            None,
+            "a later ack must not pass earlier unacked work"
+        );
+        h.ack(1, Ok(())).await.unwrap();
+        assert_eq!(h.checkpoint(), None);
+        h.ack(0, Ok(())).await.unwrap();
+        assert_eq!(
+            h.checkpoint(),
+            Some(300),
+            "all three now acknowledged in order"
+        );
+        assert!(h.pending.is_empty());
+        h.writer.flush(&h.metrics).unwrap();
+        assert_eq!(
+            checkpoint::load(&h.writer.path)
+                .unwrap()
+                .unwrap()
+                .binlog_position,
+            300
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_stops_the_checkpoint_before_it_even_when_later_ones_succeed() {
+        let mut h = GatedHarness::commit_all(&[100, 200, 300]).await;
+        h.ack(0, Ok(())).await.unwrap();
+        assert_eq!(h.checkpoint(), Some(100));
+        h.ack(2, Ok(())).await.unwrap();
+        assert_eq!(h.checkpoint(), Some(100));
+        // Transaction 1 fails on one partition: the pipeline must stop with an
+        // error and the durable checkpoint must not pass position 100.
+        let error = h
+            .ack(1, Err(anyhow::anyhow!("partition 7 rejected the batch")))
+            .await;
+        let error = error.unwrap_err();
+        assert!(
+            error.downcast_ref::<DeliveryFailed>().is_some(),
+            "classified for pipeline.delivery_retries"
+        );
+        assert_eq!(h.checkpoint(), Some(100));
+        h.writer.flush(&h.metrics).unwrap();
+        assert_eq!(
+            checkpoint::load(&h.writer.path)
+                .unwrap()
+                .unwrap()
+                .binlog_position,
+            100
         );
     }
 }

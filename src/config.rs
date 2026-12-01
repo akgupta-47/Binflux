@@ -13,6 +13,32 @@ pub struct Config {
     pub metrics: MetricsConfig,
     pub kafka: KafkaConfig,
     pub output: OutputConfig,
+    pub http: HttpConfig,
+}
+
+/// HTTP sink (`--sink http`): one POST per committed transaction.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HttpConfig {
+    /// Endpoint receiving `application/x-ndjson` POSTs.
+    pub url: String,
+    /// Whole-request deadline; a timeout is a failed delivery.
+    pub timeout_ms: u64,
+    /// Extra request headers (do not put secrets here; use authorization_env).
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Environment variable holding the full Authorization header value.
+    pub authorization_env: Option<String>,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            timeout_ms: 30_000,
+            headers: Default::default(),
+            authorization_env: None,
+        }
+    }
 }
 
 /// Row event envelope. `full` (the default) is the documented envelope with
@@ -72,6 +98,13 @@ pub struct SourceConfig {
     pub initial_file: Option<String>,
     pub initial_position: Option<u32>,
     pub include_databases: Vec<String>,
+    /// `database.table` patterns (`*` wildcard). Empty: every table of the included databases.
+    pub include_tables: Vec<String>,
+    /// `database.table` patterns removed after `include_tables`.
+    pub exclude_tables: Vec<String>,
+    /// `database.table.column` patterns removed from row images and emitted
+    /// schemas. Primary-key columns are always kept.
+    pub exclude_columns: Vec<String>,
     pub retry_initial_delay_ms: u64,
     pub retry_max_delay_ms: u64,
     /// Maximum retries after the initial connection attempt; 0 means unlimited.
@@ -97,9 +130,14 @@ pub struct PipelineConfig {
     pub max_event_bytes: usize,
     pub max_transaction_events: usize,
     pub max_transaction_bytes: usize,
+    /// After a failed transaction delivery (any sink), restart the session from
+    /// the last acknowledged checkpoint up to this many times in a row (0 = stop).
+    pub delivery_retries: u32,
+    pub delivery_retry_initial_delay_ms: u64,
+    pub delivery_retry_max_delay_ms: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetricsConfig {
     /// Optional Prometheus HTTP bind address. Keep this on localhost unless protected externally.
@@ -147,14 +185,6 @@ impl Default for KafkaConfig {
     }
 }
 
-impl Default for MetricsConfig {
-    fn default() -> Self {
-        Self {
-            listen_address: None,
-        }
-    }
-}
-
 impl Default for SourceConfig {
     fn default() -> Self {
         Self {
@@ -169,6 +199,9 @@ impl Default for SourceConfig {
             initial_file: None,
             initial_position: None,
             include_databases: Vec::new(),
+            include_tables: Vec::new(),
+            exclude_tables: Vec::new(),
+            exclude_columns: Vec::new(),
             retry_initial_delay_ms: 1_000,
             retry_max_delay_ms: 30_000,
             retry_max_attempts: 0,
@@ -193,6 +226,9 @@ impl Default for PipelineConfig {
             max_event_bytes: 16 * 1024 * 1024,
             max_transaction_events: 100_000,
             max_transaction_bytes: 64 * 1024 * 1024,
+            delivery_retries: 0,
+            delivery_retry_initial_delay_ms: 1_000,
+            delivery_retry_max_delay_ms: 30_000,
         }
     }
 }
@@ -215,6 +251,7 @@ impl Config {
         if self.source.server_id == 0 {
             bail!("source.server_id must be nonzero");
         }
+        crate::filter::Filters::new(&self.source)?;
         if self.pipeline.max_in_flight_transactions == 0 {
             bail!("pipeline.max_in_flight_transactions must be at least 1");
         }
@@ -289,6 +326,23 @@ impl Config {
         if self.kafka.linger_ms > 1_000 {
             bail!("kafka.linger_ms must be at most 1000");
         }
+        if self.pipeline.delivery_retry_initial_delay_ms == 0
+            || self.pipeline.delivery_retry_max_delay_ms
+                < self.pipeline.delivery_retry_initial_delay_ms
+        {
+            bail!(
+                "pipeline.delivery_retry_initial_delay_ms must be nonzero and not exceed delivery_retry_max_delay_ms"
+            );
+        }
+        if !self.http.url.is_empty() {
+            let url = Url::parse(&self.http.url).context("http.url is not a valid URL")?;
+            if !matches!(url.scheme(), "http" | "https") {
+                bail!("http.url must use http or https");
+            }
+        }
+        if self.http.timeout_ms == 0 {
+            bail!("http.timeout_ms must be nonzero");
+        }
         let schema_topic = &self.output.schema_topic;
         if self.output.compact()
             && (schema_topic.is_empty()
@@ -297,7 +351,9 @@ impl Config {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)))
         {
-            bail!("output.schema_topic must be a valid Kafka topic name when output.format is compact");
+            bail!(
+                "output.schema_topic must be a valid Kafka topic name when output.format is compact"
+            );
         }
         if self.kafka.sasl_username_env.is_some() != self.kafka.sasl_password_env.is_some()
             || self.kafka.sasl_username_env.is_some() != self.kafka.sasl_mechanism.is_some()

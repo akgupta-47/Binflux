@@ -1,4 +1,5 @@
-FROM mysql:8.4
+ARG MYSQL_IMAGE=mysql:8.4
+FROM ${MYSQL_IMAGE}
 COPY --chown=mysql:mysql tests/certs/ca.pem /etc/mysql/certs/ca.pem
 COPY --chown=mysql:mysql tests/certs/server-cert.pem /etc/mysql/certs/server-cert.pem
 COPY --chown=mysql:mysql tests/certs/server-key.pem /etc/mysql/certs/server-key.pem

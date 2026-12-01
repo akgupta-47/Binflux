@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: docker/mysql.Dockerfile
+      args:
+        MYSQL_IMAGE: ${BINFLUX_MYSQL_IMAGE:-mysql:8.4}
     environment:
       MYSQL_ROOT_PASSWORD: root-test-only
       MYSQL_DATABASE: shop
@@ -19,5 +21,30 @@ services:
       timeout: 2s
       retries: 60
 
+  # Kafka-compatible broker for scripts/test-kafka-failures.sh (profile "kafka").
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.2.2
+    profiles: [kafka]
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1G
+      - --overprovisioned
+      # internal: rpk inside the container; external: binflux on the host.
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://127.0.0.1:9092,external://127.0.0.1:${BINFLUX_KAFKA_PORT:-19092}
+    ports:
+      - "127.0.0.1:${BINFLUX_KAFKA_PORT:-19092}:19092"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health", "--exit-when-healthy"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
 volumes:
   mysql-data:
+  redpanda-data:

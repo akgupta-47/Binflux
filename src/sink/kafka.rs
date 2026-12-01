@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{TimeZone, Utc};
 use futures::future::join_all;
 use rskafka::{
+    BackoffConfig,
     client::{
         Client, ClientBuilder, Credentials, SaslConfig,
         partition::{Compression, UnknownTopicHandling},
@@ -114,7 +115,18 @@ impl KafkaSink {
         if brokers.iter().any(String::is_empty) {
             bail!("kafka.bootstrap_servers must be a comma-separated list of host:port values");
         }
-        let mut builder = ClientBuilder::new(brokers).client_id(config.client_id.clone());
+        let timeout = Duration::from_millis(config.message_timeout_ms);
+        // rskafka's default backoff retries broker requests forever (up to 500 s
+        // apart). Give every request the same deadline as a record, so a broker
+        // outage surfaces as a delivery failure instead of a silent stall.
+        let mut builder = ClientBuilder::new(brokers)
+            .client_id(config.client_id.clone())
+            .backoff_config(BackoffConfig {
+                init_backoff: Duration::from_millis(100),
+                max_backoff: timeout.min(Duration::from_secs(5)),
+                base: 2.0,
+                deadline: Some(timeout),
+            });
         if config.tls {
             let roots =
                 rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -147,9 +159,9 @@ impl KafkaSink {
             };
             builder = builder.sasl_config(sasl);
         }
-        let client = builder
-            .build()
+        let client = tokio::time::timeout(timeout, builder.build())
             .await
+            .context("timed out connecting to Kafka bootstrap brokers")?
             .context("connecting to Kafka bootstrap brokers")?;
         info!(
             brokers = %config.bootstrap_servers,
@@ -167,7 +179,7 @@ impl KafkaSink {
             schema_topic: schema_topic.to_owned(),
             partition_id: config.partition,
             partition_by: config.partition_by.clone(),
-            timeout: Duration::from_millis(config.message_timeout_ms),
+            timeout,
             compression: match config.compression.to_ascii_lowercase().as_str() {
                 "none" => Compression::NoCompression,
                 "gzip" => Compression::Gzip,
@@ -203,10 +215,9 @@ impl KafkaSink {
         if let Some(partitions) = self.topic_partitions.lock().await.get(topic) {
             return Ok(partitions.clone());
         }
-        let topics = self
-            .client
-            .list_topics()
+        let topics = tokio::time::timeout(self.timeout, self.client.list_topics())
             .await
+            .context("timed out reading Kafka topic metadata")?
             .context("reading Kafka topic metadata")?;
         let partitions = topics
             .into_iter()
@@ -234,10 +245,19 @@ impl KafkaSink {
             return Ok(worker.clone());
         }
         let partition = Arc::new(
-            self.client
-                .partition_client(topic.to_owned(), partition_id, UnknownTopicHandling::Error)
-                .await
-                .with_context(|| format!("opening Kafka topic {topic} partition {partition_id}"))?,
+            tokio::time::timeout(
+                self.timeout,
+                self.client.partition_client(
+                    topic.to_owned(),
+                    partition_id,
+                    UnknownTopicHandling::Error,
+                ),
+            )
+            .await
+            .with_context(|| {
+                format!("timed out opening Kafka topic {topic} partition {partition_id}")
+            })?
+            .with_context(|| format!("opening Kafka topic {topic} partition {partition_id}"))?,
         );
         let (sender, mut receiver) = mpsc::channel::<PartitionWrite>(32);
         let timeout = self.timeout;
@@ -389,7 +409,8 @@ impl Sink for KafkaSink {
                     Record {
                         key: Some(key.clone()),
                         value: Some(
-                            serde_json::to_vec(schema).context("serializing Kafka schema record")?,
+                            serde_json::to_vec(schema)
+                                .context("serializing Kafka schema record")?,
                         ),
                         headers: BTreeMap::from([(
                             "binflux-record-type".to_owned(),

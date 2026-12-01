@@ -1,6 +1,6 @@
 # Binlog protocol support
 
-Binflux uses the `mysql-binlog-connector-rust` parser and replication client, currently pinned by the vendored 0.3.5 source. Its upstream support notes list MySQL 5.6, 5.7, 8.0, and 8.4.13, file/position and GTID stream starts, ROW event V1/V2, JSON and decimal values, TLS support, and MySQL transaction compression. Binflux has only integration-targeted MySQL 8.4 so far; it does not claim the entire upstream compatibility matrix.
+Binflux uses the `mysql-binlog-connector-rust` parser and replication client, currently pinned by the vendored 0.3.5 source. Its upstream support notes list MySQL 5.6, 5.7, 8.0, and 8.4.13, file/position and GTID stream starts, ROW event V1/V2, JSON and decimal values, TLS support, and MySQL transaction compression. Binflux's real-binlog reliability suite passes against MySQL 8.0.46, 8.4 and 9.7.4 (`scripts/test-mysql-versions.sh`); it does not claim the entire upstream compatibility matrix.
 
 The adapter runs on a dedicated thread because the dependency uses async-std and Binflux uses Tokio. Events pass through a bounded Tokio channel. The local patch changes TLS certificate verification to use web roots or the configured PEM CA path. This avoids upstream's permissive certificate verifier. `source.tls_ca_cert` must name a PEM trust bundle if the server uses a private CA.
 
