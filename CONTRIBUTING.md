@@ -36,7 +36,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 ```
 
-For changes that affect binlog decoding, transactions, checkpointing, reconnects, or delivery, run the disposable real-MySQL reliability suite:
+[docs/testing.md](docs/testing.md) lists every suite and which ones to run for which kind of change. For changes that affect binlog decoding, transactions, checkpointing, reconnects, or delivery, run the disposable real-MySQL reliability suite:
 
 ```sh
 ./scripts/test-mysql-reliability.sh
